@@ -128,6 +128,11 @@ class Settings(BaseSettings):
     # How long a browser has to use an upload link before it expires.
     upload_url_ttl: int = 900
 
+    # Long side of a page thumbnail, in pixels (the viewer's Thumbnails panel).
+    # Part of the stored key, so changing it makes a fresh set rather than
+    # serving the old size.
+    thumbnail_px: int = 200
+
     # How many drawing sets may be read at once. One peaked at 434 MB, so two
     # together is an out-of-memory kill on a 1 GB host -- and the kernel takes
     # the whole process, losing both jobs and every request in flight. Raise it

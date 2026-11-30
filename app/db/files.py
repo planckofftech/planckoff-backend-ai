@@ -155,6 +155,59 @@ def put(key: str, path: Path) -> None:
     log.info("r2: stored %s (%.1f MB)", key, path.stat().st_size / 1048576)
 
 
+def put_bytes(key: str, body: bytes, content_type: str,
+              cache_control: str | None = None) -> None:
+    """Store a small object made here -- a page thumbnail, a marker."""
+    settings = get_settings()
+    extra = {"ContentType": content_type}
+    if cache_control:
+        extra["CacheControl"] = cache_control
+    client().put_object(Bucket=settings.r2_bucket, Key=key, Body=body, **extra)
+
+
+def get_bytes(key: str) -> bytes | None:
+    """A small object's bytes, or None when there is no such object."""
+    settings = get_settings()
+    try:
+        found = client().get_object(Bucket=settings.r2_bucket, Key=key)
+    except client().exceptions.NoSuchKey:
+        return None
+    return found["Body"].read()
+
+
+def list_keys(prefix: str) -> dict[str, object]:
+    """Every key under a prefix, with when it was last written."""
+    settings = get_settings()
+    out: dict[str, object] = {}
+    pages = client().get_paginator("list_objects_v2").paginate(
+        Bucket=settings.r2_bucket, Prefix=prefix)
+    for page in pages:
+        for item in page.get("Contents", []):
+            out[item["Key"]] = item.get("LastModified")
+    return out
+
+
+def remove_prefix(prefix: str) -> int:
+    """Delete everything under a prefix. How many objects went.
+
+    Never raises, for the same reason `remove` does not: the rows are going
+    either way, and a few kilobytes left behind is a cleanup job.
+    """
+    settings = get_settings()
+    removed = 0
+    try:
+        keys = list(list_keys(prefix))
+        for start in range(0, len(keys), 1000):
+            chunk = keys[start:start + 1000]
+            client().delete_objects(
+                Bucket=settings.r2_bucket,
+                Delete={"Objects": [{"Key": k} for k in chunk], "Quiet": True})
+            removed += len(chunk)
+    except Exception as exc:  # noqa: BLE001 - boto3 raises its own hierarchy
+        log.warning("r2: could not delete under %s: %s", prefix, exc)
+    return removed
+
+
 def remove(key: str) -> bool:
     """Delete one stored set. True if it is gone, False if it could not be.
 
