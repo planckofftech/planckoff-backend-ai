@@ -34,6 +34,7 @@ from pydantic import BaseModel, Field
 
 from app.api.deps import Caller, parse_pages, require_api_key, require_caller
 from app.config import get_settings
+from app.api import thumbnails as thumbs
 from app.api.offload import in_worker
 from app.core import review
 from app.core.pdf_doc import NotAPdfError
@@ -529,6 +530,8 @@ async def _read_and_store(project_id: str, path, *, filename: str,
                             detail="Read the schedule but could not store it. "
                                    "The result was not saved.")
     document_id, door_count = stored
+    # The viewer's Thumbnails panel. Made after this answer, from storage.
+    thumbs.after_upload(document_id)
 
     # Locating the doors on the drawings is a second, slower pass, and it runs
     # after this answer, not inside it. On a 199-sheet theatre set it took ten
@@ -761,7 +764,7 @@ async def remove_document(
     brings back. Hiding it is reversible; deleting it is not.
     """
     db = _db()
-    found = (db.table("documents").select("id, filename, source_uri")
+    found = (db.table("documents").select("id, filename, source_uri, plans_uri")
              .eq("id", document_id).execute())
     if not found.data:
         raise HTTPException(status_code=404, detail="No such document.")
@@ -779,6 +782,9 @@ async def remove_document(
     file_removed = False
     if doc.get("source_uri") and files.available():
         file_removed = await asyncio.to_thread(files.remove, doc["source_uri"])
+    if files.available():
+        for key in {doc.get("source_uri"), doc.get("plans_uri")}:
+            await asyncio.to_thread(thumbs.forget, key)
     log.info("db: deleted document %s (%s)", document_id, doc["filename"])
     return {"document_id": document_id, "deleted": True,
             "filename": doc["filename"], "file_removed": file_removed}
@@ -932,6 +938,7 @@ async def remove_project(
         for key in keys:
             if await asyncio.to_thread(files.remove, key):
                 removed += 1
+            await asyncio.to_thread(thumbs.forget, key)
     log.info("db: deleted project %s (%s) and %d file(s)",
              project_id, name, removed)
     return {"project_id": project_id, "deleted": True, "name": name,
@@ -1214,6 +1221,8 @@ async def attach_plans(
     # Remembered only once the drawings have been read, so a file that turns
     # out not to be a PDF does not leave the document pointing at it.
     store.set_plans_uri(document_id, body.key)
+    # New drawings are a new key, so their thumbnails are a new set.
+    thumbs.after_new_drawings(body.key)
     saved = store.save_audit(document_id, result)
     return {"document_id": document_id, "plans_key": body.key,
             "doors": len(rows),
