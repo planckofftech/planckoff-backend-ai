@@ -44,6 +44,21 @@ _MARK_PIXELS = 2600
 _MAX_MARK_DPI = 260
 # Points to pixels: PDF user space is 72 dpi.
 _PDF_DPI = 72.0
+# The dpi a sheet is rendered at when nothing raises it.
+DEFAULT_DPI = 110
+# What the stored full-page images aim for (app/core/full_pages.py). The same
+# number as the crop's, so a stored page is as sharp as `whole=true` gives.
+WHOLE_PAGE_PX = _MARK_PIXELS
+
+
+def crop_dpi(span_pt: float, dpi: int = DEFAULT_DPI) -> int:
+    """The dpi a crop `span_pt` points wide is rendered at: at least `dpi`,
+    raised to fill about `_MARK_PIXELS` across, never past `_MAX_MARK_DPI`.
+
+    Shared with the stored full pages, which are the crop of a whole sheet --
+    so a page served from storage is the picture `/preview?whole=true` drew.
+    """
+    return min(_MAX_MARK_DPI, max(dpi, int(_MARK_PIXELS / max(span_pt, 1.0) * _PDF_DPI)))
 
 
 def _table_bottom(grid: TableGrid, doc: PdfDoc, page_index: int) -> float:
@@ -184,7 +199,7 @@ def _other_tables(doc: PdfDoc, page_index: int, candidate: PageCandidate,
     return out
 
 
-def render_preview(doc: PdfDoc, candidate: PageCandidate, *, dpi: int = 110,
+def render_preview(doc: PdfDoc, candidate: PageCandidate, *, dpi: int = DEFAULT_DPI,
                    located: bool = True,
                    box: tuple[float, float, float, float] | None = None,
                    box_label: str = "",
@@ -224,10 +239,9 @@ def render_preview(doc: PdfDoc, candidate: PageCandidate, *, dpi: int = 110,
             # a page fraction cannot be turned into a position in the crop.
             clip_out.extend([clip[0] / width, clip[1] / height,
                              clip[2] / width, clip[3] / height])
-        span = max(clip[2] - clip[0], 1.0)
-        crop_dpi = min(_MAX_MARK_DPI, max(dpi, int(_MARK_PIXELS / span * _PDF_DPI)))
         image = Image.open(io.BytesIO(
-            doc.render_png(page_index, dpi=crop_dpi, clip=clip))).convert("RGB")
+            doc.render_png(page_index, dpi=crop_dpi(clip[2] - clip[0], dpi),
+                           clip=clip))).convert("RGB")
         # Every door on the sheet at once. No grid is measured and no single
         # label is drawn: the point of this view is the pattern -- where the
         # doors are, and where a stretch of building has none.
