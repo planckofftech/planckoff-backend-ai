@@ -132,6 +132,11 @@ class Settings(BaseSettings):
     # Part of the stored key, so changing it makes a fresh set rather than
     # serving the old size.
     thumbnail_px: int = 200
+    # Make full-size page images (app/core/full_pages.py) in the same
+    # background pass as the thumbnails. About a second of CPU per page on the
+    # instance that answers requests; off leaves the stored ones served and
+    # the viewer on /preview for the rest.
+    page_images: bool = True
 
     # How many drawing sets may be read at once. One peaked at 434 MB, so two
     # together is an out-of-memory kill on a 1 GB host -- and the kernel takes

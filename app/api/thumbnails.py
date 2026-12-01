@@ -26,6 +26,10 @@ Where they live, next to `{project}/{sha256}.pdf`:
 The key is the drawings' content hash, so a page's thumbnail never changes
 under its key: new drawings are a new key. The size is in the key too, so
 changing THUMBNAIL_PX makes a new set rather than serving the old size.
+
+The same pass, after the thumbnails, makes every page at viewing size for the
+plan viewer, under `{project}/{sha256}.pages/{px}/` with the same markers plus
+`sizes.json`. Served by app/api/full_pages.py; see app/core/full_pages.py.
 """
 
 from __future__ import annotations
@@ -35,13 +39,16 @@ import hashlib
 import json
 import logging
 import re
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from typing import Callable, Iterator
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response, status
 from fastapi.responses import JSONResponse
 
 from app.api.deps import require_api_key
 from app.config import get_settings
+from app.core import full_pages as full
 from app.core import thumbnails as render
 from app.db import files, store
 
@@ -109,9 +116,26 @@ def _etag(drawings_key: str, px: int, page: int) -> str:
 
 # --- making them ----------------------------------------------------------
 
+def pages_folder(drawings_key: str, px: int | None = None) -> str:
+    """Where one set's full-size pages live (app/core/full_pages.py), beside
+    its thumbnails: `{project}/{sha256}.pages/{px}/`. Without `px`, every
+    size -- what a delete removes."""
+    base = drawings_key[:-4] if drawings_key.lower().endswith(".pdf") else drawings_key
+    root = f"{base}.pages/"
+    return root if px is None else f"{root}{px}/"
+
+
+def full_page_key(drawings_key: str, page: int) -> str:
+    return f"{pages_folder(drawings_key, full.PX)}{page}.{full.EXTENSION}"
+
+
 def _state(drawings_key: str, px: int) -> tuple[dict, set[int], bool]:
     """(done.json or {}, pages stored, someone is rendering now)."""
-    where = folder(drawings_key, px)
+    return _state_at(folder(drawings_key, px))
+
+
+def _state_at(where: str) -> tuple[dict, set[int], bool]:
+    """`_state` for any stored set of page images, by its folder."""
     listed = files.list_keys(where)
     pages: set[int] = set()
     for key in listed:
@@ -138,43 +162,106 @@ def _state(drawings_key: str, px: int) -> tuple[dict, set[int], bool]:
     return done, pages, making
 
 
+@dataclass(frozen=True)
+class _Set:
+    """One kind of stored page image for one set of drawings."""
+    name: str
+    where: str
+    key: Callable[[int], str]
+    pages: Callable[..., Iterator[tuple[int, bytes | None]]]
+    media_type: str
+    # Run once, before the first page: what every page needs to know first.
+    prepare: Callable[..., None] | None = None
+
+
+def _thumbnail_set(drawings_key: str, px: int) -> _Set:
+    return _Set(name="thumbnails", where=folder(drawings_key, px),
+                key=lambda page: page_key(drawings_key, px, page),
+                pages=lambda doc, skip: render.render_pages(doc, px, skip=skip),
+                media_type=render.MEDIA_TYPE)
+
+
+def _full_page_set(drawings_key: str) -> _Set:
+    where = pages_folder(drawings_key, full.PX)
+
+    def prepare(doc) -> None:
+        # Every page's size, before any page: the viewer needs it to lay its
+        # overlay over a page it loads from a signed link, which carries no
+        # headers. Cheap -- no page is drawn to work it out.
+        files.put_bytes(f"{where}sizes.json",
+                        json.dumps(full.sizes(doc)).encode(), "application/json",
+                        cache_control=_OBJECT_CACHE)
+
+    return _Set(name="pages", where=where,
+                key=lambda page: full_page_key(drawings_key, page),
+                pages=lambda doc, skip: full.render_pages(doc, skip=skip),
+                media_type=full.MEDIA_TYPE, prepare=prepare)
+
+
 def _make(drawings_key: str, px: int) -> None:
+    """Make a set's thumbnails only. See `_make_sets`."""
+    _make_sets(drawings_key, [_thumbnail_set(drawings_key, px)])
+
+
+def _make_sets(drawings_key: str, wanted: list[_Set]) -> None:
     """Render every page not already stored, store each as it is made, then
-    mark the set done. Synchronous: runs on a worker thread."""
+    mark the set done -- for each kind in `wanted`, in order, from one pull of
+    the drawings. Synchronous: runs on a worker thread.
+
+    Thumbnails come first: they are cheap, and the panel wants every page.
+    Full pages follow, page by page, so the first are served long before the
+    last is drawn.
+    """
     from app.core.pdf_doc import PdfDoc
 
-    where = folder(drawings_key, px)
-    done, have, making = _state(drawings_key, px)
-    if done or making:
+    todo: list[tuple[_Set, set[int]]] = []
+    for kind in wanted:
+        done, have, making = _state_at(kind.where)
+        if not done and not making:
+            todo.append((kind, have))
+    if not todo:
         return
-    files.put_bytes(f"{where}making", b"", "text/plain")
+    for kind, _have in todo:
+        files.put_bytes(f"{kind.where}making", b"", "text/plain")
     path = None
     try:
         path = files.fetch(drawings_key)
-        failed: list[int] = []
         with PdfDoc(path) as doc:
             count = doc.page_count
-            for page, image in render.render_pages(doc, px, skip=have):
-                if image is None:
-                    failed.append(page)
-                    continue
-                files.put_bytes(page_key(drawings_key, px, page), image,
-                                render.MEDIA_TYPE, cache_control=_OBJECT_CACHE)
-        files.put_bytes(f"{where}done.json",
-                        json.dumps({"pages": count, "failed": failed}).encode(),
-                        "application/json")
-        log.info("thumbnails: %s done, %d pages (%d failed)",
-                 drawings_key, count, len(failed))
+            for kind, have in todo:
+                if kind.prepare is not None:
+                    kind.prepare(doc)
+                failed: list[int] = []
+                for page, image in kind.pages(doc, have):
+                    if image is None:
+                        failed.append(page)
+                        continue
+                    files.put_bytes(kind.key(page), image, kind.media_type,
+                                    cache_control=_OBJECT_CACHE)
+                files.put_bytes(f"{kind.where}done.json",
+                                json.dumps({"pages": count, "failed": failed}).encode(),
+                                "application/json")
+                files.remove(f"{kind.where}making")
+                log.info("%s: %s done, %d pages (%d failed)",
+                         kind.name, drawings_key, count, len(failed))
     finally:
         if path is not None:
             files.discard(path)
-        files.remove(f"{where}making")
+        for kind, _have in todo:
+            files.remove(f"{kind.where}making")
+
+
+def _sets_for(drawings_key: str, px: int) -> list[_Set]:
+    out = [_thumbnail_set(drawings_key, px)]
+    if get_settings().page_images:
+        out.append(_full_page_set(drawings_key))
+    return out
 
 
 def start(drawings_key: str, px: int | None = None) -> bool:
-    """Make a set's thumbnails in the background. False if already underway
-    in this process. Never raises: thumbnails are never worth a failed
-    request."""
+    """Make a set's thumbnails, and its full-size pages, in the background.
+    False if already underway in this process. Never raises: neither is ever
+    worth a failed request."""
     px = px or get_settings().thumbnail_px
     token = folder(drawings_key, px)
     if token in _MAKING:
@@ -188,7 +275,8 @@ def start(drawings_key: str, px: int | None = None) -> bool:
     async def run() -> None:
         try:
             async with _lock():
-                await asyncio.to_thread(_make, drawings_key, px)
+                await asyncio.to_thread(_make_sets, drawings_key,
+                                        _sets_for(drawings_key, px))
         except Exception as exc:  # noqa: BLE001 - tried again on next request
             log.warning("thumbnails: %s failed: %s", drawings_key, exc)
         finally:
@@ -227,9 +315,10 @@ def after_upload(document_id: str) -> None:
 
 
 def forget(drawings_key: str | None) -> None:
-    """Delete every size of a set's thumbnails. Never raises."""
+    """Delete every size of a set's thumbnails and full pages. Never raises."""
     if drawings_key:
         files.remove_prefix(folder(drawings_key))
+        files.remove_prefix(pages_folder(drawings_key))
 
 
 # --- serving them -----------------------------------------------------------

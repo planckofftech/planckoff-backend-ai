@@ -12,6 +12,7 @@ from app.api.pages import router as pages_router
 from app.api.schedule_areas import router as schedule_areas_router
 from app.api.storage import router as storage_router
 from app.api.thumbnails import router as thumbnails_router
+from app.api.full_pages import router as full_pages_router
 from app.config import get_settings
 
 settings = get_settings()
@@ -67,6 +68,8 @@ app.include_router(schedule_areas_router)
 app.include_router(pages_router)
 # Small pictures of every page, for the viewer's Thumbnails panel.
 app.include_router(thumbnails_router)
+# Every page at viewing size, kept, so opening one is not a /preview render.
+app.include_router(full_pages_router)
 # Hardware list prices. Reads only what scripts/load_price_book.py stored.
 app.include_router(prices_router)
 # Watching the makers' websites for new editions of those books.
