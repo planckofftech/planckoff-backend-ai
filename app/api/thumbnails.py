@@ -38,7 +38,11 @@ import asyncio
 import hashlib
 import json
 import logging
+import multiprocessing
+import os
 import re
+from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Callable, Iterator
@@ -258,6 +262,73 @@ def _sets_for(drawings_key: str, px: int) -> list[_Set]:
     return out
 
 
+# --- where the pass runs ----------------------------------------------------
+#
+# In a child process, at low priority. On a worker thread it took the server
+# down with it: PyMuPDF holds the GIL while it draws, so a thread rendering
+# pages left the event loop about a fifth of its time, frozen up to 1.6 s at
+# once (measured on the Fernie set, whose pages take 72 s as thumbnails and
+# five minutes at full size). Every /preview a person clicked queued behind
+# it. A process has its own GIL, and `nice` tells the OS that requests come
+# first when there is one CPU to share.
+#
+# Off in the test suite (tests/conftest.py): a child process cannot see the
+# storage the tests fake in this one, and .env holds real credentials.
+IN_CHILD = True
+# How much lower the child runs than the server (POSIX `nice`; ignored on
+# Windows, where the process still keeps the GIL off the server).
+_CHILD_NICE = 10
+_pool: ProcessPoolExecutor | None = None
+
+
+def _child_start() -> None:
+    """Runs once in the child, before its first pass."""
+    if hasattr(os, "nice"):
+        try:
+            os.nice(_CHILD_NICE)
+        except OSError:
+            pass
+    logging.basicConfig(
+        level=get_settings().log_level.upper(),
+        format="%(asctime)s %(levelname)s %(name)s %(message)s")
+
+
+def _pass(drawings_key: str, px: int) -> None:
+    """One set's whole pass. Top-level and given only text and a number, so
+    it can be sent to the child."""
+    _make_sets(drawings_key, _sets_for(drawings_key, px))
+
+
+def _executor() -> ProcessPoolExecutor:
+    """One child, kept between passes so its imports are paid once.
+
+    Spawned rather than forked: the server has threads (the event loop's
+    pool, boto3's), and a fork copies their locks mid-use.
+    """
+    global _pool
+    if _pool is None:
+        _pool = ProcessPoolExecutor(
+            max_workers=1, mp_context=multiprocessing.get_context("spawn"),
+            initializer=_child_start)
+    return _pool
+
+
+async def _run_pass(drawings_key: str, px: int) -> None:
+    global _pool
+    if not IN_CHILD:
+        await asyncio.to_thread(_pass, drawings_key, px)
+        return
+    loop = asyncio.get_running_loop()
+    try:
+        await loop.run_in_executor(_executor(), _pass, drawings_key, px)
+    except BrokenProcessPool:
+        # The child died -- most likely out of memory on a huge sheet. A new
+        # one is made for the next pass; this set is tried again on the next
+        # request, its stale `making` marker aside after _STALE_MAKING.
+        _pool = None
+        raise
+
+
 def start(drawings_key: str, px: int | None = None) -> bool:
     """Make a set's thumbnails, and its full-size pages, in the background.
     False if already underway in this process. Never raises: neither is ever
@@ -275,8 +346,7 @@ def start(drawings_key: str, px: int | None = None) -> bool:
     async def run() -> None:
         try:
             async with _lock():
-                await asyncio.to_thread(_make_sets, drawings_key,
-                                        _sets_for(drawings_key, px))
+                await _run_pass(drawings_key, px)
         except Exception as exc:  # noqa: BLE001 - tried again on next request
             log.warning("thumbnails: %s failed: %s", drawings_key, exc)
         finally:

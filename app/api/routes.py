@@ -517,8 +517,14 @@ async def preview(
     rect = _parse_box(box)
     marked = _parse_marks(marks)
 
-    async with _pdf_to_render(file, document_id) as path:
-      try:
+    def _render(path):
+        """All of the PDF work, on a worker thread.
+
+        Opening, scoring and drawing a sheet is seconds of CPU on a dense set.
+        Done here in the route it held the event loop, so one slow sheet
+        stopped every other request -- the next sheet a person clicked
+        included -- until it finished.
+        """
         with PdfDoc(path) as doc:
             if page is not None and 1 <= page <= doc.page_count and (
                     marked or rect is not None or whole):
@@ -535,8 +541,7 @@ async def preview(
                                      box_label=label or "", marks=marked,
                                      clip_out=clip, drawn_out=drawn,
                                      draw=draw, whole=whole)
-                return _preview_response(png, chosen, located, rect, marked,
-                                         clip, drawn)
+                return png, chosen, located, clip, drawn
 
             scores = page_finder.find_schedule_pages(doc)
             candidates = page_finder.passing(scores)
@@ -567,9 +572,15 @@ async def preview(
                                  box_label=label or "", marks=marked,
                                  clip_out=clip, drawn_out=drawn, draw=draw,
                                  whole=whole)
-      except NotAPdfError as exc:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST,
-                            detail="File is not a readable PDF.") from exc
+            return png, chosen, located, clip, drawn
+
+    async with _pdf_to_render(file, document_id) as path:
+        try:
+            png, chosen, located, clip, drawn = await asyncio.to_thread(
+                _render, path)
+        except NotAPdfError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST,
+                                detail="File is not a readable PDF.") from exc
 
     return _preview_response(png, chosen, located, rect, marked, clip, drawn)
 
