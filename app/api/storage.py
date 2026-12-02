@@ -36,7 +36,7 @@ from app.api.deps import Caller, parse_pages, require_api_key, require_caller
 from app.config import get_settings
 from app.api import thumbnails as thumbs
 from app.api.offload import in_worker
-from app.core import review
+from app.core import markers, review
 from app.core.pdf_doc import NotAPdfError
 from app.db import files, removed_pages, store
 from app.db.store import _insert as _insert_rows
@@ -692,7 +692,8 @@ async def stored_document(
         ]
         if primary_only:
             measured = [d for d in measured if d.get("is_primary")]
-        out["detections"] = _name_the_counted_sheet(measured + placed, sheets)
+        out["detections"] = markers.add(
+            _name_the_counted_sheet(measured + placed, sheets), sheets)
         out["suppressed"] = len(store.tombstones(document_id))
     out["plan_status"] = _plan_status(document_id)
     # Pages a person removed: left out of the plan view, offered for undo.
@@ -1139,7 +1140,8 @@ async def export_project(project_id: str,
         ]
         out.append({
             "document": doc, "doors": doors, "sheets": sheets,
-            "detections": _name_the_counted_sheet(dets + placed, sheets)})
+            "detections": markers.add(
+                _name_the_counted_sheet(dets + placed, sheets), sheets)})
     return {"project_id": project_id, "documents": out}
 
 
