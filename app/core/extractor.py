@@ -413,8 +413,54 @@ _TRAILING_WORDS = re.compile(r"^(\S+)\s+(.*[A-Za-z]{3}.*)$")
 # line break the cell wrapped at.
 _TAG_LIST_SEP = re.compile(r"\s*(?:[,;&]|\bAND\b|\s)\s*", re.I)
 
+# A run of doors written as its first and last: "101-114", "116 - 123",
+# "D101 THRU D114". The word forms are always a range. A bare dash is a range
+# only where the table does not use dashes in its marks -- see
+# one_row_per_door.
+_RANGE_WORD = re.compile(r"\s*\b(?:THRU|THROUGH|TO)\b\s*", re.I)
+_RANGE_DASH = re.compile(r"\s*[-–—]\s*")
+# Joined by a dash ("~"), a prefix must be on both ends: "D101-D114" is a run,
+# but "PV03-12" is valve 12 of group PV03. Joined by a word ("^"), "D101 THRU
+# 114" leaves no doubt.
+_RANGE = re.compile(r"^([A-Z]{0,2})(\d{2,4})(?:~\1|\^\1?)(\d{2,4})$", re.I)
+# The most doors one range may stand for. Wylie's longest is 14; a number pair
+# further apart than this is not a run of doors built alike.
+_RANGE_MOST = 100
 
-def listed_tags(tag: str) -> list[str]:
+
+def _range(part: str) -> list[str]:
+    """The doors a marked 'first~last' stands for, or [] if it is not a run.
+
+    Both ends written alike -- the same prefix, the same number of digits -- and
+    the last after the first, so "10-01" and "1-101", which are marks, are not.
+    """
+    found = _RANGE.match(part)
+    if not found:
+        return []
+    prefix, first, last = found.groups()
+    start, end = int(first), int(last)
+    if len(first) != len(last) or not 0 < end - start < _RANGE_MOST:
+        return []
+    return [f"{prefix}{n:0{len(first)}d}" for n in range(start, end + 1)]
+
+
+def _marked(tag: str, dashes: bool) -> str:
+    """The cell with each range's join written '^' (a word) or '~' (a dash),
+    so splitting on spaces keeps "116 - 123" in one piece. Dashes only where
+    they may be ranges."""
+    tag = re.sub(r"(?<=\d)" + _RANGE_WORD.pattern + r"(?=[A-Z]{0,2}\d)", "^", tag,
+                 flags=re.I)
+    if dashes:
+        tag = re.sub(r"(?<=\d)" + _RANGE_DASH.pattern + r"(?=[A-Z]{0,2}\d)", "~", tag,
+                     flags=re.I)
+    return tag
+
+
+def _parts(tag: str, dashes: bool) -> list[str]:
+    return [p for p in _TAG_LIST_SEP.split(_marked((tag or "").strip(), dashes)) if p]
+
+
+def listed_tags(tag: str, dash_ranges: bool = True) -> list[str]:
     """The door numbers a cell lists, where it lists more than one -- else [].
 
     A schedule that has several doors built the same writes them in one row:
@@ -422,25 +468,69 @@ def listed_tags(tag: str) -> list[str]:
     "101,102,103,109 110,111,112,113". Kept as one door, five and eight doors
     became one each, with a number no plan prints.
 
+    Or it writes the first and the last: Wylie Tech Park's door table on its
+    floor plan reads "101-114" and "116 - 123; 125 - 130" -- 28 doors in two
+    rows. `dash_ranges` False reads a dash as part of a mark, for a table whose
+    marks have one.
+
     Every part must be shaped like a door number, so "105 B" -- one door's
     mark -- and "STAIR 1" are never split.
     """
     from app.core.page_finder import TAG_RE
 
-    parts = [p for p in _TAG_LIST_SEP.split((tag or "").strip()) if p]
-    if len(parts) < 2 or not all(TAG_RE.match(p) for p in parts):
-        return []
-    return parts
+    doors: list[str] = []
+    for part in _parts(tag, dash_ranges):
+        if "~" in part or "^" in part:
+            run = _range(part)
+            if not run:
+                return []
+            doors += run
+        elif TAG_RE.match(part):
+            doors.append(part)
+        else:
+            return []
+    return doors if len(doors) >= 2 else []
+
+
+def _dash_is_in_the_marks(rows: list[DoorRow]) -> bool:
+    """Whether this table writes a dash inside its door marks.
+
+    A tower numbers its doors floor-dash-door, and there "10-12" is door 12 on
+    the tenth floor, not doors 10, 11 and 12. It gives itself away two ways. A
+    dashed mark that cannot be a run -- "10-01", "1-101", "A-12", "101-A".
+    Or runs that cannot all be true at once: "02-03" and "02-04" both claim
+    door 03, and Pleasant Camp's "10-20" and "10-30" both claim 10 to 20.
+    """
+    claimed: list[str] = []
+    for row in rows:
+        parts = _parts(row.door_tag, True)
+        for part in parts:
+            if "~" in part:
+                run = _range(part)
+                if not run:
+                    return True
+                claimed += run
+            elif re.search(r"[A-Z]-\d|\d-[A-Z]", part, re.I):
+                return True
+            elif len(parts) == 1 and "^" not in part:
+                claimed.append(part)
+    return len(claimed) != len(set(claimed))
 
 
 def one_row_per_door(rows: list[DoorRow]) -> tuple[list[DoorRow], list[str]]:
     """Rows with a listed door number split into one row per door, each
-    carrying the whole row's spec. Returns (rows, the cells that were split)."""
+    carrying the whole row's spec. Returns (rows, the cells that were split).
+
+    A range is not split where another row already holds one of its doors:
+    "101 THRU 103" beside a row of its own for 102 is not doors 101 to 103."""
+    dashes = not _dash_is_in_the_marks(rows)
+    singles = {r.door_tag.strip() for r in rows if r.door_tag}
     out: list[DoorRow] = []
     split: list[str] = []
     for row in rows:
-        tags = listed_tags(row.door_tag)
-        if not tags:
+        tags = listed_tags(row.door_tag, dashes)
+        ranged = any(c in _marked(row.door_tag or "", dashes) for c in "~^")
+        if not tags or (ranged and singles & set(tags)):
             out.append(row)
             continue
         split.append(row.door_tag.strip())
@@ -466,6 +556,9 @@ def _split_run_on_tag(values: dict[str, str]) -> None:
     tag = values.get("door_tag", "")
     found = _TRAILING_WORDS.match(tag.strip())
     if not found or not page_finder.TAG_RE.match(found.group(1)):
+        return
+    # "101 THRU 114" is a run of doors, not door 101 from room "THRU 114".
+    if "^" in _marked(tag.strip(), False):
         return
     values["door_tag"] = found.group(1)
     if not values.get("from_space"):
