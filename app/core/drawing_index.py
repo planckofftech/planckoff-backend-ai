@@ -99,12 +99,18 @@ def _normal(number: str) -> str:
     return re.sub(r"[-.\s]", "", number.upper())
 
 
-def read_entries(doc: PdfDoc) -> list[IndexEntry]:
-    """Every sheet the cover index lists, in its order. [] if there is none."""
+def read_entries(doc: PdfDoc, *, ocr: bool = True) -> list[IndexEntry]:
+    """Every sheet the cover index lists, in its order. [] if there is none.
+
+    `ocr=False` reads only an index printed as text: an index on a scan, or
+    drawn as outlines, costs tens of seconds to read as an image.
+    """
     for page_index in range(min(_SEARCH_PAGES, doc.page_count)):
         entries = _entries_from(doc.text_items(page_index))
         if entries:
             return entries
+    if not ocr:
+        return []
     # A scanned set: the front sheets carry no text at all. Recognise them,
     # but only the few that can hold the index, and only where it is.
     for page_index in range(min(_OCR_SEARCH_PAGES, doc.page_count)):
