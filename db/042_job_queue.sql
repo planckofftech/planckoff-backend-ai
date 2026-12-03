@@ -44,9 +44,10 @@
 -- claim_reading_job(worker, stale_seconds, max_attempts)
 --     Takes the oldest job waiting, or the oldest whose server went silent,
 --     and marks it reading for `worker`. Two servers asking at once get
---     different jobs (skip locked). Plan passes on one set run in the order
---     asked, as before: one is not taken while an earlier one on the same set
---     is still waiting or running.
+--     different jobs (skip locked). Plan reads on one set run in the order
+--     asked, as before, and so do box reads of its schedule: one is not taken
+--     while an earlier one of its kind on the same set is still waiting or
+--     running.
 
 alter table reading_jobs add column if not exists params jsonb;
 alter table reading_jobs add column if not exists attempts int not null default 0;
@@ -82,8 +83,9 @@ begin
                  or (c.status = 'reading'
                      and coalesce(c.heartbeat_at, c.updated_at)
                          < now() - make_interval(secs => p_stale_seconds)))
-            -- Plan passes on one set replace each other's boxes: in order.
-            and (c.kind <> 'plan' or not exists (
+            -- Plan reads on one set replace each other's boxes, and box
+            -- reads of its schedule each other's doors: each in order.
+            and (c.kind not in ('plan', 'schedule_area') or not exists (
                     select 1
                       from reading_jobs o
                      where o.document_id = c.document_id

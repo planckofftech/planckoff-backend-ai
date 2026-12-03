@@ -22,9 +22,9 @@ the table, oldest first, as it has room:
 Before db/042 is run, or with JOB_QUEUE=false, `enqueue` says no and the
 caller runs the job in its own memory, as before.
 
-Not here: reading a schedule or plan area (app/api/areas.py,
-schedule_areas.py), which still runs in memory -- a few seconds' work on one
-sheet, asked for by a person watching.
+Reading a box drawn on a plan or a schedule (app/api/areas.py,
+schedule_areas.py) goes through here too. Run again after its server stopped,
+one whose result was already saved is not saved twice -- see those modules.
 """
 
 from __future__ import annotations
@@ -49,6 +49,8 @@ WORKER = f"{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex[:8]}"
 # What happened, never why.
 _GAVE_UP = {
     "plan": "Locating doors on the plans did not finish. Please try again.",
+    "schedule_area": "Reading this part of the schedule did not finish. "
+                     "Please try again.",
 }
 _GAVE_UP_READ = "Reading this drawing set did not finish. Please upload it again."
 
@@ -135,8 +137,37 @@ async def _work(job: dict[str, Any]) -> None:
             params.pop("document_id"), None, rows, params.pop("schedule_page", None),
             job["id"], key=params.pop("key"), doors=set(doors) if doors else None,
             **params)
+    elif run == "plan_area":
+        from app.api import areas
+
+        rows = [DoorRow(**r) for r in params.pop("rows", None) or []]
+        await areas._read_area(params.pop("area_id"), params.pop("document_id"),
+                               params.pop("key"), rows, params.pop("schedule_page"),
+                               job["id"], **params)
+    elif run == "schedule_area":
+        from app.api import schedule_areas
+
+        await schedule_areas._read_boxes(params["read_id"], params["document_id"],
+                                         params["key"], job["id"], params["drawn"])
     else:
         raise ValueError(f"unknown job work {run!r}")
+
+
+def _give_up(job: dict[str, Any]) -> None:
+    """Fail a job, and the area read it was, so neither says reading for ever."""
+    message = _GAVE_UP.get(job.get("kind"), _GAVE_UP_READ)
+    store.finish_job(job["id"], "failed", message=message,
+                     document_id=job.get("document_id"))
+    params = job.get("params") or {}
+    try:
+        if params.get("run") == "plan_area":
+            from app.db import areas
+            areas.update(params["area_id"], status="failed", message=message)
+        elif params.get("run") == "schedule_area":
+            from app.db import schedule_areas
+            schedule_areas.update(params["read_id"], status="failed", message=message)
+    except Exception as exc:  # noqa: BLE001 - the job says it either way
+        log.info("job %s: area read not marked failed: %s", job["id"], exc)
 
 
 async def _beat(job_id: str) -> None:
@@ -160,9 +191,7 @@ async def _run(job: dict[str, Any]) -> None:
         log.warning("job %s failed after %.0f s: %s", job_id,
                     time.perf_counter() - started, exc)
         try:
-            kind = job.get("kind")
-            await asyncio.to_thread(store.finish_job, job_id, "failed",
-                                    message=_GAVE_UP.get(kind, _GAVE_UP_READ))
+            await asyncio.to_thread(_give_up, job)
         except Exception:  # noqa: BLE001 - the sweep covers it
             pass
     finally:
@@ -181,10 +210,7 @@ async def _give_up_spent() -> None:
         return
     for job in spent:
         try:
-            await asyncio.to_thread(
-                store.finish_job, job["id"], "failed",
-                message=_GAVE_UP.get(job.get("kind"), _GAVE_UP_READ),
-                document_id=job.get("document_id"))
+            await asyncio.to_thread(_give_up, job)
             log.warning("job %s given up after %d tries", job["id"],
                         job.get("attempts") or 0)
         except Exception as exc:  # noqa: BLE001
