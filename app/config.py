@@ -144,6 +144,15 @@ class Settings(BaseSettings):
     # with the memory, not with the core count.
     max_concurrent_extractions: int = 1
 
+    # Background reads and plan passes taken from the jobs table (db/042), so
+    # a job waiting its turn outlives the server that took its upload. Off,
+    # or before db/042 is run, they run in this server's memory as before.
+    job_queue: bool = True
+    # How often an idle server looks for waiting jobs. A job queued on this
+    # server is started at once; this is for jobs another server queued, or
+    # one that stopped left behind.
+    job_poll_seconds: float = 10.0
+
     # Memory one sheet's vector geometry may take when measuring door swings.
     # One plan sheet carries 2.9 million paths -- a hatch drawn as lines -- and
     # loading them took 4.4 GB, past the 4 GiB instance, which killed the plan

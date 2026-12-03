@@ -1,9 +1,11 @@
 import logging
+from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app import __version__
+from app.api import job_queue
 from app.api.areas import router as areas_router
 from app.api.price_watch import router as price_watch_router
 from app.api.prices import router as prices_router
@@ -36,7 +38,19 @@ if settings.api_key == "dev-key":
         "deployment. Set REQUIRE_REAL_API_KEY=true there to make this fatal."
     )
 
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    # Background reads and plan passes waiting in the jobs table (db/042):
+    # taken while this server is up, handed back when it stops.
+    job_queue.start()
+    try:
+        yield
+    finally:
+        await job_queue.stop()
+
+
 app = FastAPI(
+    lifespan=lifespan,
     title="Planckoff Door Schedule Extraction API",
     version=__version__,
     description=(

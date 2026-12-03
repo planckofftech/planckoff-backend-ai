@@ -36,8 +36,9 @@ from app.api.deps import Caller, parse_pages, require_api_key, require_caller
 from app.config import get_settings
 from app.api import thumbnails as thumbs
 from app.api.offload import in_worker
-from app.core import markers, review
-from app.core.pdf_doc import NotAPdfError
+from app.api import job_queue
+from app.core import building_label, markers, review, schedule_link
+from app.core.pdf_doc import NotAPdfError, PdfDoc
 from app.db import files, removed_pages, store
 from app.db.store import _insert as _insert_rows
 from app.db.client import NoDatabase, client
@@ -274,6 +275,14 @@ async def add_uploaded_document(
 # Held here so a task is not collected while it runs.
 _READINGS: set[asyncio.Task] = set()
 
+
+def _hold(held: set, work) -> None:
+    """Run `work` after the answer, in this server's memory, held in `held`
+    so it is not collected while it runs."""
+    task = asyncio.get_running_loop().create_task(work)
+    held.add(task)
+    task.add_done_callback(held.discard)
+
 # What a person waiting is told. What happened, never why.
 _NO_SCHEDULE = "No door schedule was found in this drawing set."
 _NOT_A_PDF = "This file could not be read as a PDF."
@@ -292,44 +301,52 @@ def _read_later(job_id: str, project_id: str, key: str, *, filename: str,
     answered; the reading takes as long as it takes, and the job says when it
     is done.
     """
-    async def run() -> None:
-        started = time.perf_counter()
-        path = None
-        try:
-            path = await asyncio.to_thread(files.fetch, key)
-            done = await _read_and_store(
-                project_id, path, filename=filename, sha256=sha256,
-                size_bytes=files.size_of(key), revision=revision,
-                source_uri=key, plans=plans, allow_ai=allow_ai,
-                ai_read=ai_read, pages=pages)
-            store.finish_job(job_id, "ready", document_id=done["document_id"],
-                             doors=done.get("doors"), message=done.get("review"),
-                             needs_review=bool(done.get("review")))
-            log.info("job %s ready in %.0f s", job_id, time.perf_counter() - started)
-        except HTTPException as exc:
-            detail = str(exc.detail)
-            if exc.status_code == 422 and "door schedule" in detail.lower():
-                store.finish_job(job_id, "no_schedule", message=_NO_SCHEDULE)
-            elif exc.status_code == 422:
-                store.finish_job(job_id, "failed", message=_NOT_A_PDF)
-            else:
-                store.finish_job(job_id, "failed", message=_TRY_AGAIN)
-            log.info("job %s ended %s after %.0f s: %s", job_id, exc.status_code,
-                     time.perf_counter() - started, detail)
-        except Exception as exc:  # noqa: BLE001 - recorded on the job
-            log.warning("job %s failed after %.0f s: %s", job_id,
-                        time.perf_counter() - started, exc)
-            try:
-                store.finish_job(job_id, "failed", message=_TRY_AGAIN)
-            except Exception:  # noqa: BLE001 - the stale check covers it
-                pass
-        finally:
-            if path is not None:
-                files.discard(path)
+    params = {"project_id": project_id, "key": key, "filename": filename,
+              "sha256": sha256, "revision": revision, "plans": plans,
+              "allow_ai": allow_ai, "ai_read": ai_read, "pages": pages}
+    if job_queue.enqueue(job_id, "read", params):
+        return
+    _hold(_READINGS, _read_job(job_id, **params))
 
-    task = asyncio.get_running_loop().create_task(run())
-    _READINGS.add(task)
-    task.add_done_callback(_READINGS.discard)
+
+async def _read_job(job_id: str, project_id: str, key: str, *, filename: str,
+                    sha256: str, revision: str | None, plans: bool,
+                    allow_ai: bool, ai_read: bool = False,
+                    pages: list[int] | None = None) -> None:
+    """The reading itself -- see _read_later."""
+    started = time.perf_counter()
+    path = None
+    try:
+        path = await asyncio.to_thread(files.fetch, key)
+        done = await _read_and_store(
+            project_id, path, filename=filename, sha256=sha256,
+            size_bytes=files.size_of(key), revision=revision,
+            source_uri=key, plans=plans, allow_ai=allow_ai,
+            ai_read=ai_read, pages=pages)
+        store.finish_job(job_id, "ready", document_id=done["document_id"],
+                         doors=done.get("doors"), message=done.get("review"),
+                         needs_review=bool(done.get("review")))
+        log.info("job %s ready in %.0f s", job_id, time.perf_counter() - started)
+    except HTTPException as exc:
+        detail = str(exc.detail)
+        if exc.status_code == 422 and "door schedule" in detail.lower():
+            store.finish_job(job_id, "no_schedule", message=_NO_SCHEDULE)
+        elif exc.status_code == 422:
+            store.finish_job(job_id, "failed", message=_NOT_A_PDF)
+        else:
+            store.finish_job(job_id, "failed", message=_TRY_AGAIN)
+        log.info("job %s ended %s after %.0f s: %s", job_id, exc.status_code,
+                 time.perf_counter() - started, detail)
+    except Exception as exc:  # noqa: BLE001 - recorded on the job
+        log.warning("job %s failed after %.0f s: %s", job_id,
+                    time.perf_counter() - started, exc)
+        try:
+            store.finish_job(job_id, "failed", message=_TRY_AGAIN)
+        except Exception:  # noqa: BLE001 - the stale check covers it
+            pass
+    finally:
+        if path is not None:
+            files.discard(path)
 
 
 @router.get("/jobs/{job_id}")
@@ -351,6 +368,11 @@ async def reading_job(job_id: str, _key: str = Depends(require_api_key)):
         "id", "status", "message", "document_id", "doors", "filename", "kind",
         "created_at", "updated_at")}
     found["needs_review"] = bool(job.get("needs_review"))
+    # A read waiting its turn in the queue (db/042) is reported as reading, as
+    # it always was; `waiting` says it has not started.
+    found["waiting"] = found["status"] == "queued"
+    if found["waiting"] and job.get("kind") in ("read", "reread"):
+        found["status"] = "reading"
     return found
 
 
@@ -397,105 +419,269 @@ def _plan_pass_later(document_id: str, path, rows, schedule_page: int | None,
     With `pages` or `doors` it is a reprocess: only those are looked at, and
     only what they cover is replaced -- see store.save_reprocess.
     """
+    if job_id and job_queue.enqueue(job_id, "plan", {
+            "document_id": document_id,
+            "rows": [r.model_dump(mode="json") for r in rows],
+            "schedule_page": schedule_page,
+            "key": key,
+            "detect": detect, "budget_usd": budget_usd, "pages": pages,
+            "doors": sorted(doors) if doors else None, "regions": regions},
+            needs_key=True):
+        return
     owned: Path | None = None
     if path is not None:
         handle, name = tempfile.mkstemp(suffix=".pdf")
         os.close(handle)
         owned = Path(name)
         shutil.copyfile(path, owned)
+    _hold(_PLAN_PASSES, _plan_pass(
+        document_id, owned, rows, schedule_page, job_id, key=key, detect=detect,
+        budget_usd=budget_usd, pages=pages, doors=doors, regions=regions))
+
+
+async def _plan_pass(document_id: str, owned: Path | None, rows,
+                     schedule_page: int | None, job_id: str | None, *,
+                     key: str | None, detect: bool = False,
+                     budget_usd: float | None = None,
+                     pages: list[int] | None = None,
+                     doors: set[str] | None = None,
+                     regions: list[dict] | None = None) -> None:
+    """The plan pass itself -- see _plan_pass_later. `owned` is this pass's own
+    copy of the file, deleted after; without one it fetches `key`."""
+    copied = owned is not None
+    started = time.perf_counter()
+    try:
+        # Plan reads on one document replace each other's boxes: one at
+        # a time, in the order asked.
+        await store.wait_turn(job_id, document_id)
+        started = time.perf_counter()
+        # Read now, not when asked: a page removed while this waited its
+        # turn is skipped too.
+        skip = await asyncio.to_thread(removed_pages.pages, document_id)
+        asked = pages
+        if skip and pages:
+            pages = [p for p in pages if p not in skip]
+            regions = [r for r in regions or [] if r["page"] not in skip] or None
+        if asked and not pages:
+            if job_id:
+                store.finish_job(job_id, "ready", document_id=document_id,
+                                 doors=0, message=_PAGES_REMOVED,
+                                 needs_review=True)
+            return
+        if owned is None:
+            owned = await asyncio.to_thread(files.fetch, key)
+        by_page: dict[int, list[tuple[float, float, float, float]]] = {}
+        for r in regions or []:
+            by_page.setdefault(r["page"], []).append(
+                (r["x0"], r["y0"], r["x1"], r["y1"]))
+        found = await in_worker(audit(owned, rows=rows, detect=detect,
+                                      budget_usd=budget_usd,
+                                      schedule_page=schedule_page,
+                                      pages=pages, doors=doors,
+                                      regions=by_page or None,
+                                      skip_pages=skip or None))
+        if pages or doors:
+            store.save_reprocess(document_id, found, pages=pages, doors=doors,
+                                 regions=regions)
+        else:
+            store.save_audit(document_id, found)
+        if job_id:
+            # The whole set's count is a whole-set question. A pass over
+            # chosen sheets or doors counts only those, and set against
+            # the full schedule read as a failure: Victoria's Read again of
+            # one sheet reported "3 of 40 doors were placed".
+            note = (None if (pages or doors)
+                    else review.plans(len(found.located), found.door_count))
+            if (pages or doors) and not found.detected:
+                # A reprocess that found nothing finished as "ready" with
+                # no word, and the screen said the sheet was updated.
+                # Caliber's Read again of A0.2 -- a code sheet -- ran for
+                # 24 minutes and came back empty without saying so.
+                if pages:
+                    where = ", ".join(s.number or f"page {s.page}"
+                                      for s in found.floor_plans
+                                      if s.page in pages) or "these sheets"
+                    note = (f"No doors were found on {where}. Choose the "
+                            "floor plan sheets to read.")
+                else:
+                    note = "The doors asked about were not found on the plans."
+            if found.unread:
+                # Said on the job, so the person waiting is told before
+                # they open a sheet: part of it was not read, and the
+                # sheet lists which part, to be read on its own.
+                sheets = sorted({u.sheet or f"page {u.page}" for u in found.unread})
+                left = (f"Part of {', '.join(sheets)} was not read; doors "
+                        "there may be missing. Read the rest of the sheet "
+                        "to finish it.")
+                note = f"{note} {left}".strip() if note else left
+            store.finish_job(job_id, "ready", document_id=document_id,
+                             doors=len(found.located), message=note,
+                             needs_review=bool(note))
+        log.info("plan pass stored for %s: %d of %d doors located in %.0f s",
+                 document_id, len(found.located), found.door_count,
+                 time.perf_counter() - started)
+    except Exception as exc:  # noqa: BLE001 - the schedule still stands
+        log.warning("plan pass failed for %s after %.0f s: %s", document_id,
+                    time.perf_counter() - started, exc)
+        if job_id:
+            try:
+                store.finish_job(job_id, "failed", message=_PLAN_FAILED,
+                                 document_id=document_id)
+            except Exception:  # noqa: BLE001 - the stale check covers it
+                pass
+    finally:
+        if owned is not None:
+            if copied:
+                owned.unlink(missing_ok=True)
+            else:
+                files.discard(owned)
+
+
+
+def _label_building_later(document_id: str, path, filename: str) -> None:
+    """Read which building the set is for and record it, after the answer.
+
+    The caller deletes its file once it has answered, so this works on a copy
+    of its own. Never raises: a set without a building is still a takeoff.
+    """
+    from app.core import building_label
+
+    try:
+        handle, name = tempfile.mkstemp(suffix=".pdf")
+        os.close(handle)
+        owned = Path(name)
+        shutil.copyfile(path, owned)
+    except Exception as exc:  # noqa: BLE001 - see the docstring
+        log.warning("building: could not start for %s: %s", document_id, exc)
+        return
 
     async def run() -> None:
-        nonlocal owned, pages, regions
-        started = time.perf_counter()
         try:
-            # Plan reads on one document replace each other's boxes: one at
-            # a time, in the order asked.
-            await store.wait_turn(job_id, document_id)
-            started = time.perf_counter()
-            # Read now, not when asked: a page removed while this waited its
-            # turn is skipped too.
-            skip = await asyncio.to_thread(removed_pages.pages, document_id)
-            asked = pages
-            if skip and pages:
-                pages = [p for p in pages if p not in skip]
-                regions = [r for r in regions or [] if r["page"] not in skip] or None
-            if asked and not pages:
-                if job_id:
-                    store.finish_job(job_id, "ready", document_id=document_id,
-                                     doors=0, message=_PAGES_REMOVED,
-                                     needs_review=True)
-                return
-            if owned is None:
-                owned = await asyncio.to_thread(files.fetch, key)
-            by_page: dict[int, list[tuple[float, float, float, float]]] = {}
-            for r in regions or []:
-                by_page.setdefault(r["page"], []).append(
-                    (r["x0"], r["y0"], r["x1"], r["y1"]))
-            found = await in_worker(audit(owned, rows=rows, detect=detect,
-                                          budget_usd=budget_usd,
-                                          schedule_page=schedule_page,
-                                          pages=pages, doors=doors,
-                                          regions=by_page or None,
-                                          skip_pages=skip or None))
-            if pages or doors:
-                store.save_reprocess(document_id, found, pages=pages, doors=doors,
-                                     regions=regions)
-            else:
-                store.save_audit(document_id, found)
-            if job_id:
-                # The whole set's count is a whole-set question. A pass over
-                # chosen sheets or doors counts only those, and set against
-                # the full schedule read as a failure: Victoria's Read again of
-                # one sheet reported "3 of 40 doors were placed".
-                note = (None if (pages or doors)
-                        else review.plans(len(found.located), found.door_count))
-                if (pages or doors) and not found.detected:
-                    # A reprocess that found nothing finished as "ready" with
-                    # no word, and the screen said the sheet was updated.
-                    # Caliber's Read again of A0.2 -- a code sheet -- ran for
-                    # 24 minutes and came back empty without saying so.
-                    if pages:
-                        where = ", ".join(s.number or f"page {s.page}"
-                                          for s in found.floor_plans
-                                          if s.page in pages) or "these sheets"
-                        note = (f"No doors were found on {where}. Choose the "
-                                "floor plan sheets to read.")
-                    else:
-                        note = "The doors asked about were not found on the plans."
-                if found.unread:
-                    # Said on the job, so the person waiting is told before
-                    # they open a sheet: part of it was not read, and the
-                    # sheet lists which part, to be read on its own.
-                    sheets = sorted({u.sheet or f"page {u.page}" for u in found.unread})
-                    left = (f"Part of {', '.join(sheets)} was not read; doors "
-                            "there may be missing. Read the rest of the sheet "
-                            "to finish it.")
-                    note = f"{note} {left}".strip() if note else left
-                store.finish_job(job_id, "ready", document_id=document_id,
-                                 doors=len(found.located), message=note,
-                                 needs_review=bool(note))
-            log.info("plan pass stored for %s: %d of %d doors located in %.0f s",
-                     document_id, len(found.located), found.door_count,
-                     time.perf_counter() - started)
-        except Exception as exc:  # noqa: BLE001 - the schedule still stands
-            log.warning("plan pass failed for %s after %.0f s: %s", document_id,
-                        time.perf_counter() - started, exc)
-            if job_id:
-                try:
-                    store.finish_job(job_id, "failed", message=_PLAN_FAILED,
-                                     document_id=document_id)
-                except Exception:  # noqa: BLE001 - the stale check covers it
-                    pass
+            label = await asyncio.to_thread(building_label.read, owned, filename)
+            await asyncio.to_thread(store.label_building, document_id, label)
+        except Exception as exc:  # noqa: BLE001 - see the docstring
+            log.warning("building: not read for %s: %s", document_id, exc)
         finally:
-            if owned is not None:
-                if path is not None:
-                    owned.unlink(missing_ok=True)
-                else:
-                    files.discard(owned)
+            owned.unlink(missing_ok=True)
 
     task = asyncio.get_running_loop().create_task(run())
-    _PLAN_PASSES.add(task)
-    task.add_done_callback(_PLAN_PASSES.discard)
+    _READINGS.add(task)
+    task.add_done_callback(_READINGS.discard)
+
+
+# What a person is told about a file with no door schedule of its own. What
+# happened and what to do, never why.
+_DRAWINGS_LINKED = ("This file has no door schedule. Its drawings are stored, "
+                    "and the doors in {schedule}'s schedule are being located "
+                    "on them.")
+_DRAWINGS_ALONE = ("This file has no door schedule. Its drawings are stored. "
+                   "Choose the set whose schedule lists its doors to locate "
+                   "them.")
+
+
+def _schedule_for(project_id: str, document_id: str, path) -> str:
+    """The set in the job whose doors these drawings print, or ''."""
+    schedules = store.schedule_doors_by_set(project_id, leave_out=document_id)
+    if not schedules:
+        return ""
+    return schedule_link.best_schedule(schedule_link.printed_words(path), schedules)
+
+
+def _filename_of(document_id: str) -> str:
+    got = (_db().table("documents").select("filename").eq("id", document_id)
+           .execute().data)
+    return (got[0].get("filename") or "another set") if got else "another set"
+
+
+async def _store_drawings(project_id: str, path, *, filename: str, sha256: str,
+                          size_bytes: int, revision: str | None,
+                          source_uri: str | None, plans: bool) -> dict | None:
+    """Keep a set of drawings that has no schedule of its own, and locate on
+    it the doors of the set in the job whose schedule lists them.
+
+    None where it is not kept -- see store.save_drawings_only -- and the
+    caller says no door schedule was found, as it always has.
+    """
+    def pages() -> int | None:
+        try:
+            with PdfDoc(path) as doc:
+                return doc.page_count
+        except Exception:  # noqa: BLE001 - a count is not worth refusing over
+            return None
+
+    page_count = await asyncio.to_thread(pages)
+    document_id = await asyncio.to_thread(
+        store.save_drawings_only, project_id=project_id, filename=filename,
+        sha256=sha256, size_bytes=size_bytes, page_count=page_count,
+        revision=revision, source_uri=source_uri)
+    if not document_id:
+        return None
+    thumbs.after_upload(document_id)
+    _label_building_later(document_id, path, filename)
+
+    found = await asyncio.to_thread(_schedule_for, project_id, document_id, path)
+    if found:
+        await asyncio.to_thread(store.link_schedule, document_id, found)
+    # What stands now: what was just found, or what a person said before.
+    linked = await asyncio.to_thread(store.schedule_link, document_id)
+    if linked and plans:
+        rows = await asyncio.to_thread(_stored_rows, _db(), document_id)
+        if rows:
+            _plan_pass_later(document_id, path, rows, None,
+                             _plan_job(project_id, document_id, source_uri))
+    review_note = (_DRAWINGS_LINKED.format(schedule=_filename_of(linked))
+                   if linked else _DRAWINGS_ALONE)
+    return {"document_id": document_id, "reused": False, "doors": 0,
+            "rows_read": 0, "method": "drawings", "located_on_plans": None,
+            "drawings_only": True, "schedule_document_id": linked,
+            "review": review_note}
+
+
+def _link_drawings_later(project_id: str, schedule_document_id: str) -> None:
+    """After a schedule is stored: drawings in the job waiting for one, whose
+    doors it lists, are linked to it and their doors located.
+
+    TRWD's Volume II uploaded before Volume I was stored with no schedule to
+    use. When Volume I is read, its A-601 is the one -- and nothing else would
+    ever have gone back to Volume II to say so.
+    """
+    if not files.available():
+        return
+
+    async def run() -> None:
+        try:
+            waiting = await asyncio.to_thread(store.unlinked_drawings, project_id)
+        except Exception as exc:  # noqa: BLE001 - the schedule is stored either way
+            log.info("drawings not checked against %s: %s", schedule_document_id, exc)
+            return
+        for drawings in waiting:
+            if drawings["id"] == schedule_document_id:
+                continue
+            path = None
+            try:
+                path = await asyncio.to_thread(files.fetch, drawings["source_uri"])
+                found = await asyncio.to_thread(_schedule_for, project_id,
+                                                 drawings["id"], path)
+                if found != schedule_document_id:
+                    continue
+                if not await asyncio.to_thread(store.link_schedule,
+                                               drawings["id"], found):
+                    continue
+                rows = await asyncio.to_thread(_stored_rows, _db(), drawings["id"])
+                if rows:
+                    _plan_pass_later(drawings["id"], path, rows, None,
+                                     _plan_job(project_id, drawings["id"],
+                                               drawings["source_uri"]))
+                log.info("drawings %s linked to %s", drawings["id"], found)
+            except Exception as exc:  # noqa: BLE001 - one set of drawings at a time
+                log.info("drawings %s not checked: %s", drawings["id"], exc)
+            finally:
+                if path is not None:
+                    files.discard(path)
+
+    task = asyncio.get_running_loop().create_task(run())
+    _READINGS.add(task)
+    task.add_done_callback(_READINGS.discard)
 
 
 async def _read_and_store(project_id: str, path, *, filename: str,
@@ -506,7 +692,20 @@ async def _read_and_store(project_id: str, path, *, filename: str,
     try:
         result = await in_worker(extract(path, allow_ai=allow_ai,
                                          ai_read=ai_read, pages=pages))
-    except (NotAPdfError, NoScheduleFoundError, NoRowsError) as exc:
+    except NoScheduleFoundError as exc:
+        # Drawings with no schedule of their own may be the plans for another
+        # set's doors. Not where a person asked for chosen pages to be read as
+        # the schedule: that is a question about the schedule, answered.
+        drawings = None
+        if not ai_read:
+            drawings = await _store_drawings(
+                project_id, path, filename=filename, sha256=sha256,
+                size_bytes=size_bytes, revision=revision,
+                source_uri=source_uri, plans=plans)
+        if drawings is None:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return drawings
+    except (NotAPdfError, NoRowsError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except AiUnavailableError as exc:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -532,6 +731,13 @@ async def _read_and_store(project_id: str, path, *, filename: str,
     document_id, door_count = stored
     # The viewer's Thumbnails panel. Made after this answer, from storage.
     thumbs.after_upload(document_id)
+    # Which building the set is for, when the job has several. A few seconds
+    # of reading sheets, so after this answer too.
+    _label_building_later(document_id, path, filename)
+    # Drawings already in the job that had no schedule to go with: this may be
+    # it. TRWD's Volume II, uploaded before Volume I.
+    if plans:
+        _link_drawings_later(project_id, document_id)
 
     # Locating the doors on the drawings is a second, slower pass, and it runs
     # after this answer, not inside it. On a 199-sheet theatre set it took ten
@@ -623,11 +829,135 @@ async def list_documents(
     re-rendered, so a viewer needs to know before it offers the option.
     """
     wanted = "archived" if archived else "active"
-    return (_db().table("documents").select(
-        "id, filename, revision, page_count, size_bytes, created_at, "
-        "status, source_uri")
-        .eq("project_id", project_id).eq("status", wanted)
-        .order("created_at", desc=True).execute().data)
+    columns = ("id, filename, revision, page_count, size_bytes, created_at, "
+               "status, source_uri")
+    db = _db()
+
+    def listed(cols: str):
+        return (db.table("documents").select(cols)
+                .eq("project_id", project_id).eq("status", wanted)
+                .order("created_at", desc=True).execute().data)
+
+    # `building` says which building of the job each set is for (db/040), and
+    # `schedule_document_id` whose schedule a set of drawings uses (db/041).
+    # Before those have run the job still lists, without them.
+    for extra in (", building, building_by_person, schedule_document_id, "
+                  "schedule_link_by_person",
+                  ", building, building_by_person"):
+        try:
+            return listed(columns + extra)
+        except Exception as exc:  # noqa: BLE001 - only a missing column is expected
+            if "building" not in str(exc) and "schedule" not in str(exc):
+                raise
+    return listed(columns)
+
+
+class DocumentChange(BaseModel):
+    building: str | None = Field(
+        None, max_length=60,
+        description="The building this set is for, as the job calls it -- "
+        "'Building 1', 'Building A', 'East Wing'. An empty string says the set "
+        "is for no one building. Either way it stands: reading the set again "
+        "does not change it.")
+    schedule_document_id: str | None = Field(
+        None,
+        description="For a set of drawings with no door schedule of its own: "
+        "the set in the same job whose schedule lists its doors. null says "
+        "none does. Either way it stands: reading either set again does not "
+        "change it. Its doors are located on it once it is linked.")
+
+
+def _check_schedule_set(document_id: str, schedule_id: str) -> None:
+    """Refuse a link that cannot be right, saying what to do instead."""
+    db = _db()
+    pair = {d["id"]: d for d in (db.table("documents").select("id, project_id, status")
+                                 .in_("id", [document_id, schedule_id])
+                                 .execute().data or [])}
+    if document_id not in pair:
+        raise HTTPException(status_code=404, detail="No such document.")
+    if schedule_id == document_id:
+        raise HTTPException(status_code=422,
+                            detail="A set cannot use its own schedule this way.")
+    target = pair.get(schedule_id)
+    if (target is None or target.get("status") != "active"
+            or target["project_id"] != pair[document_id]["project_id"]):
+        raise HTTPException(status_code=422,
+                            detail="Choose a set in the same job.")
+    if not store.has_schedule_doors(schedule_id):
+        raise HTTPException(status_code=422,
+                            detail="That set has no door schedule to use.")
+    if store.has_schedule_doors(document_id):
+        raise HTTPException(status_code=409,
+                            detail="This set has a door schedule of its own.")
+
+
+@router.patch("/documents/{document_id}")
+async def change_document(document_id: str, body: DocumentChange,
+                          _key: str = Depends(require_api_key)):
+    """Name the building a set is for, or say whose schedule its doors are in.
+
+    Every set is read for the building it names when it is uploaded, and most
+    jobs are one building, so most sets carry none. `building` is for a set
+    that was read wrong, or not at all -- a set whose sheets carry no text and
+    whose file name says nothing.
+
+    A file with no door schedule of its own is kept as a set of drawings, and
+    linked to the set in the job whose schedule lists its doors when its
+    sheets show which one. `schedule_document_id` is for one it could not
+    tell, or told wrong.
+    """
+    _db()
+    given = body.model_fields_set
+    if not given & {"building", "schedule_document_id"}:
+        raise HTTPException(status_code=422,
+                            detail="Say what to change: building or "
+                                   "schedule_document_id.")
+    out: dict[str, Any] = {"document_id": document_id}
+
+    if "schedule_document_id" in given:
+        linked = body.schedule_document_id or None
+        if linked:
+            _check_schedule_set(document_id, linked)
+        try:
+            row = store.name_schedule_link(document_id, linked)
+        except Exception as exc:  # noqa: BLE001 - only the missing column is expected
+            if "schedule" not in str(exc):
+                raise
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Sets cannot be linked yet: db/041 has not been run."
+            ) from exc
+        if row is None:
+            raise HTTPException(status_code=404, detail="No such document.")
+        out["schedule_document_id"] = row.get("schedule_document_id")
+        out["schedule_link_by_person"] = bool(row.get("schedule_link_by_person"))
+        out["locating"] = False
+        if linked:
+            found = store.stored_pdf(document_id)
+            key = (found or {}).get("plans_uri") or (found or {}).get("source_uri")
+            rows = _stored_rows(_db(), document_id)
+            if key and rows and files.available():
+                job_id = _plan_job(found["project_id"], document_id, key)
+                _plan_pass_later(document_id, None, rows, None, job_id, key=key)
+                out["locating"] = True
+                out["job_id"] = job_id
+
+    if "building" in given:
+        try:
+            row = store.name_building(document_id,
+                                      " ".join((body.building or "").split()))
+        except Exception as exc:  # noqa: BLE001 - only the missing column is expected
+            if "building" not in str(exc):
+                raise
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Buildings cannot be named yet: db/040 has not been run."
+            ) from exc
+        if row is None:
+            raise HTTPException(status_code=404, detail="No such document.")
+        out["building"] = row.get("building", "")
+        out["building_by_person"] = bool(row.get("building_by_person"))
+    return out
 
 
 @router.get("/documents/{document_id}")
@@ -957,6 +1287,17 @@ def _stored_rows(db, document_id: str) -> list[DoorRow]:
     stored = (db.table("doors_current").select("*")
               .eq("document_id", document_id)
               .order("row_index").execute().data)
+    # A set of drawings with no schedule of its own looks for the doors of the
+    # set whose schedule lists them -- TRWD Volume II for Volume I's A-601 --
+    # and for any it was given by hand besides.
+    if not any(r.get("source", "schedule") == "schedule" for r in stored):
+        linked = store.schedule_link(document_id)
+        if linked:
+            own = {r.get("door_tag") for r in stored}
+            stored = [r for r in (db.table("doors_current").select("*")
+                                  .eq("document_id", linked)
+                                  .order("row_index").execute().data)
+                      if r.get("door_tag") not in own] + stored
     rows = []
     for row in stored:
         data = {k: v for k, v in row.items()
@@ -1138,6 +1479,20 @@ async def export_project(project_id: str,
              "tag_shape": None}
             for row in store.manual_detections(doc["id"])
         ]
+        # Every door says which building it is in. A job of several buildings
+        # numbers each the same way -- door 01 in all of them -- and this is
+        # the one list where they meet.
+        #
+        # A set for one building says so once, for all its doors. A set
+        # holding several says it per door, in the sub-headings of its
+        # schedule -- TRWD's one schedule lists "RC1 - ELECTRICAL BUILDING"
+        # and "CC1 ELECTRICAL BUILDING" -- which are each door's level. A
+        # building a person gave the set, even an empty one, stands.
+        named = doc.get("building") or ""
+        by_person = bool(doc.get("building_by_person"))
+        for door in doors:
+            door["building"] = (named if named or by_person
+                                else building_label.from_level(door.get("level") or ""))
         out.append({
             "document": doc, "doors": doors, "sheets": sheets,
             "detections": markers.add(

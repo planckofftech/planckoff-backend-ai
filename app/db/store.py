@@ -188,6 +188,10 @@ JOB_STALE_MINUTES = 45
 # given longer before it is called interrupted.
 PLAN_STALE_MINUTES = 120
 
+# A job from the queue (db/042) is given up on only when nothing has touched it
+# for this long -- no server has been up to take it.
+QUEUE_STALE_MINUTES = 24 * 60
+
 # What a person waiting is told when a job was left behind. What happened, never why.
 _INTERRUPTED = {
     "plan": "Locating doors on the plans was interrupted. Please try again.",
@@ -244,7 +248,13 @@ def _as_seen(job: dict[str, Any]) -> dict[str, Any]:
 
     if job["status"] not in ("reading", "queued"):
         return job
-    limit = PLAN_STALE_MINUTES if job.get("kind") == "plan" else JOB_STALE_MINUTES
+    if job.get("params") is not None:
+        # Run from the queue (db/042): waiting hours behind twenty other sets
+        # is normal, and a job whose server died is taken by another. Only one
+        # that nothing has touched for a day is given up on.
+        limit = QUEUE_STALE_MINUTES
+    else:
+        limit = PLAN_STALE_MINUTES if job.get("kind") == "plan" else JOB_STALE_MINUTES
     moved = datetime.fromisoformat(job["updated_at"].replace("Z", "+00:00"))
     if (datetime.now(timezone.utc) - moved).total_seconds() > limit * 60:
         job["status"] = "failed"
@@ -343,6 +353,95 @@ async def wait_turn(job_id: str | None, document_id: str, kind: str = "plan") ->
         log.warning("db: could not mark job %s reading: %s", job_id, exc)
 
 
+# --------------------------------------------------------------------------- #
+# the job queue -- see db/042
+# --------------------------------------------------------------------------- #
+
+# A running job says so this often; one silent this long is taken by another
+# server. Long enough that a slow page holding the interpreter cannot make a
+# live job look dead and have it run twice.
+HEARTBEAT_SECONDS = 30
+CLAIM_STALE_SECONDS = 600
+# Times a job is taken before it is failed: once, and once more after a server
+# died running it. A set that kills the server is not handed to every server.
+MAX_ATTEMPTS = 2
+
+
+def queue_ready() -> bool:
+    """Whether db/042 has been run."""
+    try:
+        client().table("reading_jobs").select("params").limit(1).execute()
+        return True
+    except NoDatabase:
+        return False
+    except Exception as exc:  # noqa: BLE001 - only the missing column is expected
+        if "params" not in str(exc):
+            raise
+        return False
+
+
+def enqueue_job(job_id: str, params: dict[str, Any]) -> None:
+    """Hand a job to the queue with what it runs with. It waits as queued."""
+    from datetime import datetime, timezone
+
+    client().table("reading_jobs").update(
+        {"params": params, "status": "queued", "attempts": 0,
+         "claimed_by": None, "heartbeat_at": None,
+         "updated_at": datetime.now(timezone.utc).isoformat()}
+    ).eq("id", job_id).execute()
+
+
+def claim_job(worker: str) -> dict[str, Any] | None:
+    """The oldest job this server may run now, marked as its own; or None."""
+    got = client().rpc("claim_reading_job", {
+        "p_worker": worker, "p_stale_seconds": CLAIM_STALE_SECONDS,
+        "p_max_attempts": MAX_ATTEMPTS}).execute().data
+    if isinstance(got, dict):
+        return got or None
+    return got[0] if got else None
+
+
+def beat(job_id: str, worker: str) -> None:
+    """Still running it."""
+    from datetime import datetime, timezone
+
+    now = datetime.now(timezone.utc).isoformat()
+    (client().table("reading_jobs").update({"heartbeat_at": now, "updated_at": now})
+     .eq("id", job_id).eq("claimed_by", worker).eq("status", "reading").execute())
+
+
+def hand_back(job_id: str, worker: str, attempts: int) -> None:
+    """A server stopping gives its running job back to wait for the next one,
+    without counting the try it never finished."""
+    from datetime import datetime, timezone
+
+    (client().table("reading_jobs").update(
+        {"status": "queued", "claimed_by": None, "heartbeat_at": None,
+         "attempts": max(0, attempts - 1),
+         "updated_at": datetime.now(timezone.utc).isoformat()})
+     .eq("id", job_id).eq("claimed_by", worker).eq("status", "reading").execute())
+
+
+def spent_jobs() -> list[dict[str, Any]]:
+    """Jobs taken as often as they may be whose last server went silent:
+    failed rather than taken again."""
+    from datetime import datetime, timedelta, timezone
+
+    rows = (client().table("reading_jobs").select("*")
+            .in_("status", ["queued", "reading"])
+            .gte("attempts", MAX_ATTEMPTS).execute().data or [])
+    cutoff = datetime.now(timezone.utc) - timedelta(seconds=CLAIM_STALE_SECONDS)
+    spent = []
+    for job in rows:
+        if job.get("params") is None:
+            continue
+        seen = job.get("heartbeat_at") or job.get("updated_at")
+        if job["status"] == "queued" or (
+                seen and datetime.fromisoformat(seen.replace("Z", "+00:00")) < cutoff):
+            spent.append(job)
+    return spent
+
+
 def stored_keys(project_id: str) -> list[str]:
     """Every stored file under a job, for deleting them alongside the rows."""
     db = client()
@@ -407,6 +506,161 @@ def _upsert_document(org_id: str, project_id: str, *, sha256: str,
         db.table("documents").update(row).eq("id", existing["id"]).execute()
         return existing["id"]
     return db.table("documents").insert(row).execute().data[0]["id"]
+
+
+def label_building(document_id: str, building: str) -> bool:
+    """Record the building a set was read as being for. True if stored.
+
+    Left alone once a person has named it -- '' included, since clearing a
+    wrong label is naming it too. Never raises: before db/040 there is nowhere
+    to put it, and the reading it follows has already been stored.
+    """
+    try:
+        db = client()
+        got = (db.table("documents").select("building_by_person")
+               .eq("id", document_id).execute().data)
+        if not got or got[0].get("building_by_person"):
+            return False
+        db.table("documents").update({"building": building}).eq(
+            "id", document_id).execute()
+        return True
+    except Exception as exc:  # noqa: BLE001 - see the docstring
+        log.info("db: building not stored (has db/040 been run?): %s", exc)
+        return False
+
+
+def name_building(document_id: str, building: str) -> dict[str, Any] | None:
+    """A person names the building a set is for. The row, or None if no such
+    document. Raises where db/040 has not been run."""
+    done = (client().table("documents")
+            .update({"building": building, "building_by_person": True})
+            .eq("id", document_id).execute())
+    return done.data[0] if done.data else None
+
+
+# --- drawings whose doors are scheduled in another set (db/041) -------------
+
+def _linking_ready(db) -> bool:
+    """Whether db/041 has been run. Before it, there is nowhere to say whose
+    schedule a set of drawings uses, and such a file is turned away as it
+    always was rather than stored with no way to use it."""
+    try:
+        db.table("documents").select("schedule_document_id").limit(1).execute()
+        return True
+    except Exception as exc:  # noqa: BLE001 - only the missing column is expected
+        if "schedule_document_id" not in str(exc):
+            raise
+        log.info("db: drawings-only sets need db/041")
+        return False
+
+
+def has_schedule_doors(document_id: str) -> bool:
+    """Whether the set has doors read from a schedule of its own."""
+    got = (client().table("doors").select("id").eq("document_id", document_id)
+           .eq("source", "schedule").limit(1).execute().data)
+    return bool(got)
+
+
+def save_drawings_only(*, project_id: str, filename: str, sha256: str,
+                       size_bytes: int, page_count: int | None,
+                       revision: str | None, source_uri: str | None) -> str | None:
+    """Store a set of drawings that has no door schedule of its own. Its id,
+    or None where it is not stored: db/041 not run, or the file is already a
+    set with a schedule -- reading such a set again and finding no schedule
+    must not empty it of its doors."""
+    try:
+        db = client()
+        if not _linking_ready(db):
+            return None
+        existing = find_document(project_id, sha256)
+        if existing and has_schedule_doors(existing["id"]):
+            return None
+        org = db.table("projects").select("org_id").eq("id", project_id).execute().data
+        if not org:
+            return None
+        return _upsert_document(org[0]["org_id"], project_id, sha256=sha256,
+                                filename=filename, size_bytes=size_bytes,
+                                page_count=page_count, revision=revision,
+                                source_uri=source_uri)
+    except Exception as exc:  # noqa: BLE001 - the caller says no schedule instead
+        log.warning("db: drawings not stored: %s", exc)
+        return None
+
+
+def schedule_doors_by_set(project_id: str, *, leave_out: str = "") -> dict[str, set[str]]:
+    """Each set in the job that schedules its own doors, and their numbers."""
+    db = client()
+    docs = [d["id"] for d in (db.table("documents").select("id")
+                              .eq("project_id", project_id).eq("status", "active")
+                              .execute().data or [])
+            if d["id"] != leave_out]
+    out: dict[str, set[str]] = {}
+    for doc_id in docs:
+        rows = (db.table("doors").select("door_tag").eq("document_id", doc_id)
+                .eq("source", "schedule").execute().data or [])
+        tags = {r["door_tag"] for r in rows if r.get("door_tag")}
+        if tags:
+            out[doc_id] = tags
+    return out
+
+
+def unlinked_drawings(project_id: str) -> list[dict[str, Any]]:
+    """Sets in the job with no schedule of their own and no link yet, that no
+    person has decided about: the ones a newly read schedule may be for."""
+    db = client()
+    if not _linking_ready(db):
+        return []
+    docs = (db.table("documents")
+            .select("id, filename, source_uri, schedule_document_id, "
+                    "schedule_link_by_person")
+            .eq("project_id", project_id).eq("status", "active")
+            .execute().data or [])
+    return [d for d in docs
+            if not d.get("schedule_document_id")
+            and not d.get("schedule_link_by_person")
+            and d.get("source_uri")
+            and not has_schedule_doors(d["id"])]
+
+
+def schedule_link(document_id: str) -> str | None:
+    """The set whose schedule this set's doors are in, if it has one."""
+    try:
+        got = (client().table("documents").select("schedule_document_id")
+               .eq("id", document_id).execute().data)
+    except Exception as exc:  # noqa: BLE001 - before db/041 there is no link
+        if "schedule_document_id" not in str(exc):
+            raise
+        return None
+    return (got[0].get("schedule_document_id") or None) if got else None
+
+
+def link_schedule(document_id: str, schedule_document_id: str) -> bool:
+    """Record what a reading found: these drawings' doors are in that set's
+    schedule. Left alone once a person has decided. True if stored."""
+    try:
+        db = client()
+        got = (db.table("documents").select("schedule_link_by_person")
+               .eq("id", document_id).execute().data)
+        if not got or got[0].get("schedule_link_by_person"):
+            return False
+        db.table("documents").update(
+            {"schedule_document_id": schedule_document_id}).eq(
+            "id", document_id).execute()
+        return True
+    except Exception as exc:  # noqa: BLE001 - the drawings are stored either way
+        log.info("db: schedule link not stored: %s", exc)
+        return False
+
+
+def name_schedule_link(document_id: str, schedule_document_id: str | None
+                       ) -> dict[str, Any] | None:
+    """A person says whose schedule these drawings' doors are in, or none.
+    The row, or None if no such document. Raises where db/041 is not run."""
+    done = (client().table("documents")
+            .update({"schedule_document_id": schedule_document_id,
+                     "schedule_link_by_person": True})
+            .eq("id", document_id).execute())
+    return done.data[0] if done.data else None
 
 
 def _insert(table: str, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
