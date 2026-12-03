@@ -25,6 +25,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
+from app.api import job_queue
 from app.api import storage
 from app.api.deps import Caller, require_caller
 from app.api.offload import in_worker
@@ -208,6 +209,17 @@ def _read_later(read_id: str, document_id: str, key: str, job_id: str | None,
                 drawn: list[dict]) -> None:
     """Read the boxes after the request has been answered, and record how it
     went on the read and its job."""
+    if job_queue.enqueue(job_id, "schedule_area", {
+            "read_id": read_id, "document_id": document_id, "key": key,
+            "drawn": drawn}):
+        return
+    storage._hold(storage._PLAN_PASSES,
+                  _read_boxes(read_id, document_id, key, job_id, drawn))
+
+
+async def _read_boxes(read_id: str, document_id: str, key: str,
+                      job_id: str | None, drawn: list[dict]) -> None:
+    """The box read itself -- see _read_later."""
 
     def finish(state: str, message: str | None, doors: int | None) -> None:
         schedule_areas.update(read_id, status=state, message=message)
@@ -220,56 +232,60 @@ def _read_later(read_id: str, document_id: str, key: str, job_id: str | None,
             except Exception:  # noqa: BLE001 - the stale check covers it
                 pass
 
-    async def run() -> None:
-        path = None
+    path = None
+    started = time.perf_counter()
+    try:
+        await store.wait_turn(job_id, document_id, kind="schedule_area")
+        read = schedule_areas.get(read_id) or {}
+        if read.get("status") == "undone":
+            finish("undone", None, 0)
+            return
+        if read.get("added") is not None:
+            # Run again from the queue after its server stopped, but already
+            # saved: saving again would record this read's own doors as what
+            # was there before, and undo would put them back.
+            finish("ready", read.get("message"),
+                   (read.get("added") or 0) + (read.get("updated") or 0))
+            return
+        schedule_areas.update(read_id, status="reading")
         started = time.perf_counter()
+        path = await asyncio.to_thread(files.fetch, key)
+        ai = get_settings().ai_enabled
         try:
-            await store.wait_turn(job_id, document_id, kind="schedule_area")
-            if (schedule_areas.get(read_id) or {}).get("status") == "undone":
-                finish("undone", None, 0)
-                return
-            schedule_areas.update(read_id, status="reading")
-            started = time.perf_counter()
-            path = await asyncio.to_thread(files.fetch, key)
-            ai = get_settings().ai_enabled
-            try:
-                tables, method, warnings, unread, boxes = await in_worker(_read_all(path, drawn, ai))
-            except Exception as exc:  # noqa: BLE001 - incl. the provider refusing
-                log.warning("schedule area read %s could not be read: %s", read_id, exc)
-                finish("failed", _FAILED, None)
-                return
-            if (schedule_areas.get(read_id) or {}).get("status") == "undone":
-                finish("undone", None, 0)
-                return
-            if not tables:
-                finish("ready", _NOTHING if ai else _NO_IMAGES, 0)
-                return
-            saved = schedule_areas.save(document_id, read_id, tables, method)
-            if saved is None:
-                finish("failed", _FAILED, None)
-                return
-            note = _PART if unread else None
-            if not saved["added"] and not saved["updated"]:
-                note = f"{_SAME} {note}" if note else _SAME
-            # The plan job first, then ready: whoever sees this read ready
-            # with doors added finds the job placing them already listed
-            # under the document's plan_status -- never a moment without it.
-            _place_new_doors(document_id, saved.get("added_tags") or [])
-            finish("ready", note, saved["added"] + saved["updated"])
-            log.info("schedule area read %s on %s: %d box(es), %d added, %d "
-                     "updated in %.0f s", read_id, document_id, boxes,
-                     saved["added"], saved["updated"], time.perf_counter() - started)
-        except Exception as exc:  # noqa: BLE001 - the schedule stands as it was
-            log.warning("schedule area read %s failed after %.0f s: %s", read_id,
-                        time.perf_counter() - started, exc)
+            tables, method, warnings, unread, boxes = await in_worker(_read_all(path, drawn, ai))
+        except Exception as exc:  # noqa: BLE001 - incl. the provider refusing
+            log.warning("schedule area read %s could not be read: %s", read_id, exc)
             finish("failed", _FAILED, None)
-        finally:
-            if path is not None:
-                files.discard(path)
+            return
+        if (schedule_areas.get(read_id) or {}).get("status") == "undone":
+            finish("undone", None, 0)
+            return
+        if not tables:
+            finish("ready", _NOTHING if ai else _NO_IMAGES, 0)
+            return
+        saved = schedule_areas.save(document_id, read_id, tables, method)
+        if saved is None:
+            finish("failed", _FAILED, None)
+            return
+        note = _PART if unread else None
+        if not saved["added"] and not saved["updated"]:
+            note = f"{_SAME} {note}" if note else _SAME
+        # The plan job first, then ready: whoever sees this read ready
+        # with doors added finds the job placing them already listed
+        # under the document's plan_status -- never a moment without it.
+        _place_new_doors(document_id, saved.get("added_tags") or [])
+        finish("ready", note, saved["added"] + saved["updated"])
+        log.info("schedule area read %s on %s: %d box(es), %d added, %d "
+                 "updated in %.0f s", read_id, document_id, boxes,
+                 saved["added"], saved["updated"], time.perf_counter() - started)
+    except Exception as exc:  # noqa: BLE001 - the schedule stands as it was
+        log.warning("schedule area read %s failed after %.0f s: %s", read_id,
+                    time.perf_counter() - started, exc)
+        finish("failed", _FAILED, None)
+    finally:
+        if path is not None:
+            files.discard(path)
 
-    task = asyncio.get_running_loop().create_task(run())
-    storage._PLAN_PASSES.add(task)
-    task.add_done_callback(storage._PLAN_PASSES.discard)
 
 
 @router.get("/documents/{document_id}/schedule-areas")

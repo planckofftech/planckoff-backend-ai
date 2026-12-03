@@ -23,6 +23,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
+from app.api import job_queue
 from app.api import storage
 from app.api.deps import Caller, require_caller
 from app.api.offload import in_worker
@@ -176,6 +177,22 @@ def _read_later(area_id: str, document_id: str, key: str, rows, schedule_page: i
                 budget_usd: float | None, doors: list[str] | None = None) -> None:
     """Read the area after the request has been answered, and record how it
     went on the area and its job."""
+    if job_queue.enqueue(job_id, "plan_area", {
+            "area_id": area_id, "document_id": document_id, "key": key,
+            "rows": [r.model_dump(mode="json") for r in rows],
+            "schedule_page": schedule_page, "drawn": drawn,
+            "budget_usd": budget_usd, "doors": doors}):
+        return
+    storage._hold(storage._PLAN_PASSES, _read_area(
+        area_id, document_id, key, rows, schedule_page, job_id, drawn,
+        budget_usd, doors))
+
+
+async def _read_area(area_id: str, document_id: str, key: str, rows,
+                     schedule_page: int, job_id: str | None, drawn: list[dict],
+                     budget_usd: float | None, doors: list[str] | None = None
+                     ) -> None:
+    """The area read itself -- see _read_later."""
 
     def finish(state: str, message: str | None, doors: int | None) -> None:
         areas.update(area_id, status=state, message=message)
@@ -188,86 +205,88 @@ def _read_later(area_id: str, document_id: str, key: str, rows, schedule_page: i
             except Exception:  # noqa: BLE001 - the stale check covers it
                 pass
 
-    async def run() -> None:
-        nonlocal drawn
-        path = None
+    path = None
+    started = time.perf_counter()
+    try:
+        await store.wait_turn(job_id, document_id)
+        area = areas.get(area_id) or {}
+        if area.get("status") == "undone":
+            finish("undone", None, 0)
+            return
+        if area.get("found") is not None:
+            # Run again from the queue after its server stopped, but its boxes
+            # were already saved: saving again would record this read's own
+            # boxes as what was there before, and undo would put them back.
+            finish("ready", area.get("message"), area.get("found"))
+            return
+        areas.update(area_id, status="reading")
         started = time.perf_counter()
-        try:
-            await store.wait_turn(job_id, document_id)
-            if (areas.get(area_id) or {}).get("status") == "undone":
-                finish("undone", None, 0)
+        # A page removed while this waited its turn is not read.
+        skip = await asyncio.to_thread(removed_pages.pages, document_id)
+        if skip:
+            drawn = [d for d in drawn if d["page"] not in skip]
+            if not drawn:
+                finish("ready", _REMOVED, 0)
                 return
-            areas.update(area_id, status="reading")
-            started = time.perf_counter()
-            # A page removed while this waited its turn is not read.
-            skip = await asyncio.to_thread(removed_pages.pages, document_id)
-            if skip:
-                drawn = [d for d in drawn if d["page"] not in skip]
-                if not drawn:
-                    finish("ready", _REMOVED, 0)
-                    return
-            path = await asyncio.to_thread(files.fetch, key)
+        path = await asyncio.to_thread(files.fetch, key)
 
-            pages = sorted({d["page"] for d in drawn})
-            sizes = await asyncio.to_thread(_sizes, path, pages)
-            plans = plan_areas([(d["page"], tuple(d["box"])) for d in drawn
-                                if d["page"] in sizes], sizes)
-            areas.update(area_id, plan=[p.as_json() for p in plans])
-            if not plans:
-                # Every page drawn on is past the end of the drawings file.
-                finish("ready", _NOTHING, 0)
-                return
+        pages = sorted({d["page"] for d in drawn})
+        sizes = await asyncio.to_thread(_sizes, path, pages)
+        plans = plan_areas([(d["page"], tuple(d["box"])) for d in drawn
+                            if d["page"] in sizes], sizes)
+        areas.update(area_id, plan=[p.as_json() for p in plans])
+        if not plans:
+            # Every page drawn on is past the end of the drawings file.
+            finish("ready", _NOTHING, 0)
+            return
 
-            result = PlanAudit()
-            read_pages = sorted({p.page for p in plans})
-            for start in range(0, len(read_pages), _PAGES_PER_PASS):
-                chunk = read_pages[start:start + _PAGES_PER_PASS]
-                regions: dict[int, list[tuple[float, float, float, float]]] = {}
-                for p in plans:
-                    if p.page in chunk:
-                        regions.setdefault(p.page, []).append(
-                            WHOLE if p.whole else p.read)
-                part = await in_worker(audit(path, rows=rows, detect=True,
-                                             budget_usd=budget_usd,
-                                             schedule_page=schedule_page,
-                                             pages=chunk, doors=set(doors or []) or None,
-                                             regions=regions))
-                result.floor_plans += part.floor_plans
-                result.detected += part.detected
-                result.unread += part.unread
+        result = PlanAudit()
+        read_pages = sorted({p.page for p in plans})
+        for start in range(0, len(read_pages), _PAGES_PER_PASS):
+            chunk = read_pages[start:start + _PAGES_PER_PASS]
+            regions: dict[int, list[tuple[float, float, float, float]]] = {}
+            for p in plans:
+                if p.page in chunk:
+                    regions.setdefault(p.page, []).append(
+                        WHOLE if p.whole else p.read)
+            part = await in_worker(audit(path, rows=rows, detect=True,
+                                         budget_usd=budget_usd,
+                                         schedule_page=schedule_page,
+                                         pages=chunk, doors=set(doors or []) or None,
+                                         regions=regions))
+            result.floor_plans += part.floor_plans
+            result.detected += part.detected
+            result.unread += part.unread
 
-            if doors:
-                # Only the doors asked for are an answer to this request.
-                result.detected = [d for d in result.detected if d.tag in doors]
-            result.detected = keep(result.detected, plans)
-            if (areas.get(area_id) or {}).get("status") == "undone":
-                # Undone while it was being read: nothing to put on the sheet.
-                finish("undone", None, 0)
-                return
-            saved = areas.save(document_id, area_id, result, plans, doors=doors)
-            if saved is None:
-                finish("failed", _FAILED, None)
-                return
-            note = None if result.detected else (
-                _NOT_FOUND if doors else _NOTHING)
-            if result.unread:
-                left = ("Part of this area could not be read; doors there may "
-                        "be missing. Draw around it again to finish it.")
-                note = f"{note} {left}".strip() if note else left
-            finish("ready", note, saved["added"])
-            log.info("area read %s on %s: %d door(s) in %.0f s", area_id,
-                     document_id, saved["added"], time.perf_counter() - started)
-        except Exception as exc:  # noqa: BLE001 - the sheet stands as it was
-            log.warning("area read %s failed after %.0f s: %s", area_id,
-                        time.perf_counter() - started, exc)
+        if doors:
+            # Only the doors asked for are an answer to this request.
+            result.detected = [d for d in result.detected if d.tag in doors]
+        result.detected = keep(result.detected, plans)
+        if (areas.get(area_id) or {}).get("status") == "undone":
+            # Undone while it was being read: nothing to put on the sheet.
+            finish("undone", None, 0)
+            return
+        saved = areas.save(document_id, area_id, result, plans, doors=doors)
+        if saved is None:
             finish("failed", _FAILED, None)
-        finally:
-            if path is not None:
-                files.discard(path)
+            return
+        note = None if result.detected else (
+            _NOT_FOUND if doors else _NOTHING)
+        if result.unread:
+            left = ("Part of this area could not be read; doors there may "
+                    "be missing. Draw around it again to finish it.")
+            note = f"{note} {left}".strip() if note else left
+        finish("ready", note, saved["added"])
+        log.info("area read %s on %s: %d door(s) in %.0f s", area_id,
+                 document_id, saved["added"], time.perf_counter() - started)
+    except Exception as exc:  # noqa: BLE001 - the sheet stands as it was
+        log.warning("area read %s failed after %.0f s: %s", area_id,
+                    time.perf_counter() - started, exc)
+        finish("failed", _FAILED, None)
+    finally:
+        if path is not None:
+            files.discard(path)
 
-    task = asyncio.get_running_loop().create_task(run())
-    storage._PLAN_PASSES.add(task)
-    task.add_done_callback(storage._PLAN_PASSES.discard)
 
 
 @router.get("/documents/{document_id}/areas")
