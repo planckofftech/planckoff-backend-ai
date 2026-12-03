@@ -79,6 +79,81 @@ class Rulings:
 
 # A line is treated as axis-aligned within this tolerance (pt).
 _STRAIGHT_TOL = 0.8
+# How far outside a piece of text a frame drawn round it may stand (pt), and
+# how far its side may cut into the text's own box.
+_FRAME_OUT = 3.0
+_FRAME_IN = 1.0
+# Lines at one position within this are the same line, and touch within this.
+_FRAME_SAME = 1.0
+_FRAME_TOUCH = 2.0
+
+
+def _without_text_frames(rulings: Rulings, items: list) -> Rulings:
+    """The page's lines less the frames drawn tightly round single words.
+
+    Some drawings box their text: Wylie Tech Park's door table draws a frame
+    round every heading -- "#", "OPENING", "DOOR", each sideways "TYPE" and
+    "MATERIAL". Each frame's sides are short vertical lines, and they were
+    taken as column rules: the ten-column table read as thirty, every heading
+    stood in a column of its own one place right of its values, and no door
+    got its number.
+
+    A frame is a closed box hugging one piece of text -- a side each left and
+    right, a top and a bottom -- whose sides nothing continues. A table's
+    rules run on past any one word, through the rows above or below it; a
+    table drawn one rectangle per cell continues each side in the next cell.
+    Neither is touched.
+
+    Only the frame's two sides go. They are what posed as columns; its top and
+    bottom are as short as the word is wide, and a horizontal line counts as a
+    row of the table only where it crosses most of it.
+    """
+    if not items:
+        return rulings
+
+    def index(segments: list[Segment]) -> dict[int, list[Segment]]:
+        out: dict[int, list[Segment]] = {}
+        for s in segments:
+            out.setdefault(int(s.pos), []).append(s)
+        return out
+
+    def near(by_pos: dict[int, list[Segment]], lo: float, hi: float) -> list[Segment]:
+        return [s for k in range(int(lo) - 1, int(hi) + 2) for s in by_pos.get(k, ())
+                if lo <= s.pos <= hi]
+
+    def continued(by_pos: dict[int, list[Segment]], side: Segment) -> bool:
+        return any(o is not side and abs(o.pos - side.pos) <= _FRAME_SAME
+                   and o.start <= side.end + _FRAME_TOUCH
+                   and o.end >= side.start - _FRAME_TOUCH
+                   and (o.start < side.start - _FRAME_TOUCH
+                        or o.end > side.end + _FRAME_TOUCH)
+                   for o in near(by_pos, side.pos - 1.5, side.pos + 1.5))
+
+    def sides(by_pos, lo, hi, a, b, free: bool) -> tuple[list[Segment], list[Segment]]:
+        """The lines at about lo and about hi running about a to b -- the near
+        and far side of a box round a word. `free`: only ones nothing goes on
+        from."""
+        def at(edge: float, window: tuple[float, float]) -> list[Segment]:
+            return [s for s in near(by_pos, *window)
+                    if s.start >= a - _FRAME_OUT and s.end <= b + _FRAME_OUT
+                    and s.end - s.start >= (b - a) * 0.6
+                    and not (free and continued(by_pos, s))]
+        return (at(lo, (lo - _FRAME_OUT, lo + _FRAME_IN)),
+                at(hi, (hi - _FRAME_IN, hi + _FRAME_OUT)))
+
+    v_by, h_by = index(rulings.vertical), index(rulings.horizontal)
+    framed: set[int] = set()
+    for item in items:
+        left, right = sides(v_by, item.x0, item.x1, item.y0, item.y1, True)
+        if not left or not right:
+            continue
+        top, bottom = sides(h_by, item.y0, item.y1, item.x0, item.x1, False)
+        if top and bottom:
+            framed.update(id(s) for s in left + right)
+    if not framed:
+        return rulings
+    return Rulings([s for s in rulings.vertical if id(s) not in framed],
+                   rulings.horizontal)
 # Segments shorter than this are noise (hatching, arrowheads, glyph strokes).
 _MIN_SEG_LEN = 2.0
 
@@ -630,7 +705,11 @@ class PdfDoc:
                     add(q.ul.x, q.ul.y, q.ll.x, q.ll.y)
                     add(q.ur.x, q.ur.y, q.lr.x, q.lr.y)
 
-        return Rulings(vertical, horizontal)
+        try:
+            items = self.text_items(page_index)
+        except Exception:  # noqa: BLE001 - without the text, keep every line
+            items = []
+        return _without_text_frames(Rulings(vertical, horizontal), items)
 
     def render_png(
         self, page_index: int, dpi: int = 200, clip: tuple[float, float, float, float] | None = None

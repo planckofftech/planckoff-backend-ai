@@ -562,15 +562,24 @@ def from_bookmarks(doc: PdfDoc) -> list[PlanSheet]:
     return sorted(sheets, key=lambda s: s.page)
 
 
-def index_sheets(doc: PdfDoc) -> list[PlanSheet]:
+def outline_is_usable(doc: PdfDoc, from_toc: list[PlanSheet]) -> bool:
+    """Whether the outline lists enough of the set's sheets to be its sheet
+    list -- `from_toc` being what from_bookmarks read out of it."""
+    return len(from_toc) >= max(_MIN_BOOKMARKS, doc.page_count // 3)
+
+
+def index_sheets(doc: PdfDoc, *, by_index: bool = True) -> list[PlanSheet]:
     """Every sheet, named -- from the outline if there is one, else by reading.
 
     The outline is exact and instant. Reading every page's title block is the
     fallback, and it is both slow and fallible; it stays because one real set
     in six has no outline at all.
+
+    `by_index=False` leaves out putting the cover index's numbers and titles
+    on the sheets -- for a caller that already knows the index is no help.
     """
     from_toc = from_bookmarks(doc)
-    if len(from_toc) >= max(_MIN_BOOKMARKS, doc.page_count // 3):
+    if outline_is_usable(doc, from_toc):
         # The outline names the pages it covers, and only those. A set merged
         # from several files can carry the outline of some and not the others:
         # one had bookmarks for its cover and for every consultant's sheets,
@@ -580,11 +589,12 @@ def index_sheets(doc: PdfDoc) -> list[PlanSheet]:
         covered = {s.page for s in from_toc}
         rest = [sheet_of(doc, page) for page in range(1, doc.page_count + 1)
                 if page not in covered]
-        return _named_by_index(doc, sorted(from_toc + rest, key=lambda s: s.page))
-    log.info("plan_index: no usable outline; reading %d title blocks",
-             doc.page_count)
-    return _named_by_index(doc, [sheet_of(doc, page)
-                                 for page in range(1, doc.page_count + 1)])
+        sheets = sorted(from_toc + rest, key=lambda s: s.page)
+    else:
+        log.info("plan_index: no usable outline; reading %d title blocks",
+                 doc.page_count)
+        sheets = [sheet_of(doc, page) for page in range(1, doc.page_count + 1)]
+    return _named_by_index(doc, sheets) if by_index else sheets
 
 
 def _named_by_index(doc: PdfDoc, sheets: list[PlanSheet]) -> list[PlanSheet]:

@@ -247,7 +247,23 @@ def _index_door_pages(doc: PdfDoc) -> tuple[dict[int, str], list[str]]:
                     if schedule_judge.says_door_schedule(e.title)
                     or schedule_judge.is_schedules_sheet(e.number, e.title)]
 
-        entries = drawing_index.read_entries(doc)
+        # The index as printed text first, then the outline, and only then
+        # the index read as an image. TRWD's index is three sheets drawn as
+        # outlines: read as an image it took 45 seconds and gave ten
+        # fragments, "AA-102 ELI", while its outline -- one bookmark per
+        # sheet, read in a hundredth of a second -- named A-601 DOOR AND
+        # WINDOW SCHEDULES. An outline that names no door sheet settles
+        # nothing, and the image is read as before: Mavano's door schedule
+        # sheet is named only on its scanned cover.
+        entries = drawing_index.read_entries(doc, ocr=False)
+        if not entries:
+            outline = plan_index.from_bookmarks(doc)
+            if plan_index.outline_is_usable(doc, outline):
+                named = schedule_judge.door_sheet_pages(
+                    plan_index.index_sheets(doc, by_index=False))
+                if named:
+                    return dict(sorted(named.items())), []
+            entries = drawing_index.read_entries(doc)
         wanted = door_entries(entries)
         start = 1
         if not wanted:
@@ -274,8 +290,12 @@ def _index_door_pages(doc: PdfDoc) -> tuple[dict[int, str], list[str]]:
         # room finish schedule -- rooms A101 ENTRY to A139, numbered like
         # sheets -- and trusting it skipped the title blocks, where A0.14
         # SCHEDULES, a scan holding the only door schedule, was named.
+        #
+        # Nor are the sheets then named by that index. It lists no door sheet,
+        # so all it could do is take one away -- and naming every page by it
+        # reads every page's own number, and the index again.
         sheets = (plan_index.from_bookmarks(doc) if entries and wanted
-                  else plan_index.index_sheets(doc))
+                  else plan_index.index_sheets(doc, by_index=False))
         for page, level in schedule_judge.door_sheet_pages(sheets).items():
             if pages.get(page) != schedule_judge.NAMED:
                 pages[page] = level
