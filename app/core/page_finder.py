@@ -346,31 +346,69 @@ def _scored_bands(horizontal: list[TextItem]
     return scored
 
 
-def _run_on(tags: list[TextItem], key) -> tuple[int, list[TextItem]]:
+def _run_on(tags: list[TextItem], key, doors=None) -> tuple[int, list[TextItem]]:
+    """The biggest cluster on this key, sized in doors -- `doors` gives how
+    many each item stands for, one when not given."""
     ordered = sorted(tags, key=key)
+    weight = [doors.get(id(i), 1) if doors else 1 for i in ordered]
     best_run = 0
     best: list[TextItem] = []
     start = 0
+    total = 0
     for end in range(len(ordered)):
+        total += weight[end]
         while key(ordered[end]) - key(ordered[start]) > _TAG_X_TOL:
+            total -= weight[start]
             start += 1
-        if end - start + 1 > best_run:
-            best_run = end - start + 1
+        if total > best_run:
+            best_run = total
             best = ordered[start:end + 1]
     return best_run, best
 
 
-def _longest_x_run(tags: list[TextItem]) -> tuple[int, float]:
+_WRITTEN_AS_A_LIST = re.compile(r"\d\s*(?:[,;&]|[-–—]|\bTHRU\b|\bTO\b)\s*[A-Z]{0,2}\d",
+                                re.I)
+
+
+def _listed_doors(items: list[TextItem]) -> dict[int, int]:
+    """How many doors each cell that lists several stands for, by id.
+
+    A table of doors built alike writes each group once: Wylie Tech Park's
+    door table, in a corner of its floor plan, is three rows -- "101-114",
+    "115,124", "116 - 123; 125 - 130" -- for thirty doors. Counted a cell at a
+    time it was a run of three, far short of a door column, and the set was
+    reported as having no door schedule. Read the way the schedule reader
+    reads it (extractor.listed_tags), it is thirty.
+    """
+    from app.core.extractor import listed_tags
+
+    out: dict[int, int] = {}
+    for item in items:
+        # Only a cell that is written as a list or a run. Numbers parted by
+        # spaces alone are as often a plan's grid bubbles in one span.
+        if not _WRITTEN_AS_A_LIST.search(item.text):
+            continue
+        listed = len(listed_tags(item.text))
+        if listed:
+            out[id(item)] = listed
+    return out
+
+
+def _longest_x_run(tags: list[TextItem], doors: dict[int, int] | None = None
+                   ) -> tuple[int, float]:
     """Size and left edge of the biggest cluster of tags sharing a column.
 
     Clustered on the left edge *and* on the centre, taking whichever finds more.
     A centred tag column puts "1" and "10" at different left edges, so left-edge
     clustering alone scored a column of 35 door numbers as a run of 3.
+
+    Sized in doors, not cells, where `doors` says a cell lists several -- see
+    `_listed_doors`.
     """
     best_run = 0
     best: list[TextItem] = []
     for key in (lambda i: i.x0, lambda i: i.cx):
-        run, members = _run_on(tags, key)
+        run, members = _run_on(tags, key, doors)
         if run > best_run:
             best_run, best = run, members
     # Report the left edge either way: downstream uses it as the column's start.
@@ -469,9 +507,22 @@ def _judge(horizontal: list[TextItem], band: list[TextItem], words: set[str],
     span = leaf or band
     x0 = min(i.x0 for i in span) - _BAND_X_MARGIN
     x1 = max(i.x1 for i in span) + _BAND_X_MARGIN
-    tags = [i for i in horizontal
-            if i.y0 > header_y + 1 and x0 <= i.x0 <= x1 and TAG_RE.match(i.text)]
+    below = [i for i in horizontal if i.y0 > header_y + 1 and x0 <= i.x0 <= x1]
+    tags = [i for i in below if TAG_RE.match(i.text)]
     tag_run, tag_x = _longest_x_run(tags)
+    # Counted in doors as well, for the one question of whether a door column
+    # stands here at all -- see _listed_doors. Only there: let the door count
+    # decide what a band may borrow from its neighbours, or the page's score,
+    # and a plumbing sheet's fixture-unit table -- "12-32", "33-60", ranges of
+    # pipe sizes -- borrowed its way to a pass as a door schedule.
+    door_run = tag_run
+    if tag_run < min_tag_run:
+        doors = _listed_doors(below)
+        if doors:
+            listed = [i for i in below if id(i) in doors or TAG_RE.match(i.text)]
+            door_run, door_x = _longest_x_run(listed, doors)
+            if door_run >= min_tag_run:
+                tag_x = door_x
 
     # What a band may borrow from the rest of its table's header -- see
     # `_pooled` -- depends on what stands under it.
@@ -488,7 +539,7 @@ def _judge(horizontal: list[TextItem], band: list[TextItem], words: set[str],
     # what tells them apart -- not the words, which read alike.
     counting = (pooled if pooled and tag_run >= _POOL_TAG_RUN else words)
     hits = len(counting)
-    passed = (hits >= min_header_hits and tag_run >= min_tag_run
+    passed = (hits >= min_header_hits and max(tag_run, door_run) >= min_tag_run
               and bool((pooled or words) & _DOOR_MARKERS))
     return PageCandidate(
         page_number, hits, header_y, tag_run, tag_x,
