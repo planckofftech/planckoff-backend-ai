@@ -33,6 +33,10 @@ _ROW_LINE_COVERAGE = 0.70
 # text's height rejects real grids: on one sheet the column rules covered 5.9 of
 # an 11.1 pt header and every one of them was discarded.
 _COL_LINE_COVERAGE = 0.45
+# A vertical running through this share of the table's rows is a column rule
+# even where it does not cross the heading (a group band sits over it). Near
+# the whole height, so a divider inside one row cannot qualify.
+_BODY_COL_COVERAGE = 0.90
 # Header cells sit within this many pt of the detected header baseline.
 _HEADER_BAND = 6.0
 # Consecutive header cells further apart than this belong to different tables.
@@ -444,7 +448,41 @@ def _ruled_grid(headers: list[TextItem], items: list[TextItem],
     grid.header_top = header_top
     grid.header_bottom = header_bottom
     grid.row_bounds = kept
+    grid.col_bounds = _with_body_rules(col_bounds, rulings, left, right,
+                                       kept[0], kept[-1])
     return grid
+
+
+def _with_body_rules(col_bounds: list[float], rulings: Rulings, left: float,
+                     right: float, body_top: float,
+                     body_bottom: float) -> list[float]:
+    """Add the column rules that start below a group heading.
+
+    A stacked heading bands several columns under one name -- DOOR over TYPE,
+    WIDTH, HEIGHT, THK, MATL and FINISH; SIZE over WIDTH and HEIGHT -- and the
+    rules between those columns start under the band, not at the top of the
+    heading. Only rules crossing the whole heading were counted, so each group
+    came back as one column: one set's door width read
+    "D 981 2135 -- AL INS ANOD" (type, width, height, thickness, both
+    materials and the finish in one cell), another's "6'-0" 8'-0"" with no
+    height, on every door.
+
+    A rule that runs down through the rows of the table is a column rule
+    whatever it does in the heading, so those are added. Only rules covering
+    nearly the whole body count: a cell divider inside one row, or a line
+    drawn across part of the table, is not one.
+    """
+    height = body_bottom - body_top
+    if height <= 0:
+        return col_bounds
+    extra = [
+        pos for pos, segs in _group_by_pos(rulings.vertical, _MERGE_TOL)
+        if left + _MERGE_TOL < pos < right - _MERGE_TOL
+        and _coverage(segs, body_top, body_bottom) >= height * _BODY_COL_COVERAGE
+    ]
+    if not extra:
+        return col_bounds
+    return _dedupe(col_bounds + extra, _MERGE_TOL)
 
 
 # --------------------------------------------------------------------------- #
@@ -534,6 +572,9 @@ def _reads_as_headers(text: str) -> bool:
                for w in words)
 
 
+_A_WORD = re.compile(r"[A-Z]{2,}", re.I)
+
+
 def _is_note(text: str) -> str:
     """A note ruled into the caption strip is not the table's name."""
     return text.upper().lstrip().startswith("NOTE")
@@ -569,6 +610,13 @@ def table_title(grid: TableGrid, items: list[TextItem],
         text = " ".join(i.text for i in band).strip()
         # A band full of column-ish text is another header row, not a caption.
         if _reads_as_headers(text):
+            return None, ""
+        # A caption names its table, so it has a word in it. Wylie Tech Park
+        # prints its door table, uncaptioned, in a corner of the floor plan,
+        # and what stood above it was the plan's grid bubbles -- "1 2 3 4" --
+        # or a dimension string, 4 1'-2" 8'-0" 2'-0", each shown as the
+        # table's name.
+        if not _A_WORD.search(text):
             return None, ""
         return (top, text) if 0 < len(text) <= 80 else (None, "")
 
