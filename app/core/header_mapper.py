@@ -67,6 +67,9 @@ HEADER_ALIASES: list[tuple[str, list[str]]] = [
     # the frame, and the repeat goes to the frame (see _DOOR_TO_FRAME).
     ("door_material", ["PANEL MATERIAL", "PANEL MATL", "PANEL MAT L",
                        "LEAF MATERIAL", "DOOR MATERIAL", "DR MATERIAL",
+                       # The door's face beside its CORE MATL (Austin Road).
+                       "DOOR FACE MATL", "DOOR FACE MATERIAL", "FACE MATL",
+                       "FACE MATERIAL",
                        "MATERIAL", "MATL", "MAT L", "DOOR MAT", "DR MAT", "MAT"]),
     ("door_finish", ["FINISH", "DOOR FINISH", "FIN"]),
     ("threshold", ["THRESHOLD", "THRESH"]),
@@ -118,6 +121,29 @@ _DOOR_TO_FRAME = {"door_material": "frame_material", "door_finish": "frame_finis
 _MAX_TAG_LEN = 10
 _MIN_TAG_ROWS = 3
 _MIN_TAG_UNIQUENESS = 0.9
+# A heading of two words, one saying "the number of" and the other naming a
+# door, in either order: OPENING NUMBER, NO. DOOR, and "# OPENING" -- Wylie
+# Tech Park prints # above a sideways OPENING, so the two read top-down.
+_NUMBER_WORDS = frozenset({"#", "NO", "NUM", "NUMBER", "MARK", "TAG"})
+_DOOR_WORDS = frozenset({"DOOR", "DR", "OPENING", "OPNG", "OPG"})
+# One door number among several a cell lists -- "115,124", "116 - 123; 125 -
+# 130", "101 THRU 114" -- for telling a door-number column from its values.
+_LISTED = re.compile(r"\s*(?:[,;&]|\bAND\b|\bTHRU\b|\bTO\b|\s+[-–—]\s+)\s*")
+_ONE_TAG = re.compile(r"^[A-Z0-9][A-Z0-9.\-–—]{0,9}$", re.I)
+
+
+def _names_the_number(text: str) -> bool:
+    words = text.split()
+    return (len(words) == 2 and len(set(words) & _NUMBER_WORDS) == 1
+            and len(set(words) & _DOOR_WORDS) == 1)
+
+
+def _tag_length_ok(value: str) -> bool:
+    """Short enough for a door number -- or a list of them, each short."""
+    if len(value) <= _MAX_TAG_LEN:
+        return True
+    parts = [p for p in _LISTED.split(value) if p]
+    return len(parts) >= 2 and all(_ONE_TAG.match(p) for p in parts)
 
 
 def normalize(header: str) -> str:
@@ -214,7 +240,8 @@ def map_headers(headers: list[str],
                     hit = False
                 elif mode == "exact":
                     hit = (text in aliases or bare in aliases
-                           or squeezed(text) in {squeezed(a) for a in aliases})
+                           or squeezed(text) in {squeezed(a) for a in aliases}
+                           or (field == "door_tag" and _names_the_number(text)))
                 elif mode == "prefix":
                     # Two-letter aliases match exactly or not at all: FR meant
                     # fire rating, so "FR. TYPE" -- a frame type -- was being
@@ -326,7 +353,7 @@ def infer_tag_column(mapped: list[str | None], columns: list[list[str]],
         filled = [v.strip() for v in values if v and v.strip()]
         if len(filled) < _MIN_TAG_ROWS or len(filled) < len(values) * 0.6:
             continue
-        if any(len(v) > _MAX_TAG_LEN for v in filled):
+        if not all(_tag_length_ok(v) for v in filled):
             continue
         uniqueness = len(set(filled)) / len(filled)
         if uniqueness < _MIN_TAG_UNIQUENESS:

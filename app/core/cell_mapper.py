@@ -86,7 +86,7 @@ def header_texts(grid: TableGrid, headers: list[TextItem], items: list[TextItem]
         if rulings is not None and grid.mode == "ruled" else None
     )
 
-    buckets: list[list[tuple[float, float, str]]] = [[] for _ in range(grid.n_cols)]
+    placed: list[tuple[TextItem, list[int]]] = []
     for item in band:
         if not item.horizontal:
             # A sideways heading spans its column's whole height, so the
@@ -101,9 +101,85 @@ def header_texts(grid: TableGrid, headers: list[TextItem], items: list[TextItem]
             if col is None:
                 col = grid.column_of(item.cx)
             columns = [] if col is None else [col]
+        placed.append((item, columns))
+
+    if vertical_groups is not None:
+        placed = _own_column_leaves(grid, placed)
+
+    buckets: list[list[tuple[float, float, str]]] = [[] for _ in range(grid.n_cols)]
+    for item, columns in placed:
         for col in columns:
             buckets[col].append((item.y0, item.x0, item.text))
     return [_join(b) for b in buckets]
+
+
+# Two headings on one printed line when their centres are this close.
+_SAME_LINE = 3.0
+# A fragment this many of its own heights above a column heading is that
+# heading wrapped ("FINIS" over "H"), not a group label over it.
+_WRAP_GAP = 1.6
+
+
+def _own_column(grid: TableGrid, item: TextItem) -> int | None:
+    """The one column a heading sits wholly inside, if it does."""
+    for k in range(grid.n_cols):
+        if (item.x0 >= grid.col_bounds[k] - 1
+                and item.x1 <= grid.col_bounds[k + 1] + 1):
+            return k
+    return None
+
+
+def _own_column_leaves(grid: TableGrid,
+                       placed: list[tuple[TextItem, list[int]]]
+                       ) -> list[tuple[TextItem, list[int]]]:
+    """Give the column names under a group band their own columns back.
+
+    `_spanned_columns` reads how far a heading reaches from the rules at its
+    height. Where the rules between a group's columns stop short of the
+    heading -- one sheet rules them only through the rows -- every heading
+    under DOOR looked as wide as DOOR, and each of its three columns was named
+    "DOOR TYPE MATERIAL FINISH": the mapper could not tell them apart and put
+    the door's material under frame type.
+
+    A group label is alone on its line within the group. Column names are
+    not: TYPE, MATERIAL and FINISH stand side by side, each inside one column.
+    Two or more on one line, each inside a different column, are column
+    names, and each heads only its own. A fragment just above one of them, in
+    the same column, is that name wrapped.
+    """
+    leaves: set[int] = set()
+    for i, (item, cols) in enumerate(placed):
+        if len(cols) < 2 or not item.horizontal:
+            continue
+        own = _own_column(grid, item)
+        if own is None:
+            continue
+        for j, (other, other_cols) in enumerate(placed):
+            if j == i or not other.horizontal or abs(other.cy - item.cy) > _SAME_LINE:
+                continue
+            other_own = _own_column(grid, other)
+            if (other_own is not None and other_own != own
+                    and other_own in cols):
+                leaves.add(i)
+                break
+
+    out = list(placed)
+    for i in leaves:
+        out[i] = (placed[i][0], [_own_column(grid, placed[i][0])])
+    for i, (item, cols) in enumerate(placed):
+        if i in leaves or len(cols) < 2 or not item.horizontal:
+            continue
+        own = _own_column(grid, item)
+        if own is None:
+            continue
+        height = max(item.y1 - item.y0, 1.0)
+        wrapped = any(
+            _own_column(grid, placed[k][0]) == own
+            and 0 < placed[k][0].cy - item.cy <= height * _WRAP_GAP
+            for k in leaves)
+        if wrapped:
+            out[i] = (item, [own])
+    return out
 
 
 # Share of the narrower of a heading and a column's values that must overlap
