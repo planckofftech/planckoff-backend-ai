@@ -643,9 +643,16 @@ def _one_reading_per_table(found: list[PageExtraction]) -> list[PageExtraction]:
     # losing the split on every set built that way. Between two readings of the
     # same rows, the one that resolved more columns has strictly more of the
     # sheet in it.
+    #
+    # Columns with no heading at all break a tie before that. A reading that
+    # cut the table into slivers -- every value's left edge its own column --
+    # has more columns, but most of them headed by nothing, and each heading
+    # filed one sliver to the left of its values: WIDTH held the door type and
+    # HEIGHT the width. A reading that found the sheet's columns heads them all.
     kept: list[PageExtraction] = []
     for extraction in sorted(
         found, key=lambda e: (-len({f for f in e.mapped if f}),
+                              sum(1 for h in e.headers if not h.strip()),
                               -len(e.headers), -len(e.rows))
     ):
         tags = {r.door_tag for r in extraction.rows if r.door_tag}

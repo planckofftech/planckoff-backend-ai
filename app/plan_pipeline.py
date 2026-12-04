@@ -1435,7 +1435,11 @@ async def audit(source: bytes | str | Path, *, detect: bool = False,
         sheets = plan_index.index_sheets(doc)
 
         if rows:
-            best_page = schedule_page
+            # None and 0 both say the rows came from no page of this file: a
+            # set of drawings whose doors another set schedules (TRWD Volume
+            # II) has no schedule page of its own. None reached the result
+            # unchanged and failed it, after the whole pass had run.
+            best_page = schedule_page or 0
             log.info("plan_audit using %d rows supplied by the caller; "
                      "not re-reading the schedule", len(rows))
         else:

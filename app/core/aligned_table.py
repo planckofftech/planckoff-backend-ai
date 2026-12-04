@@ -53,6 +53,9 @@ _GUTTER_BREAK, _MIN_TABLE_GAP = 3.0, 40.0
 # Heading lines stacked above the first row, at most, and how far apart two of
 # them may be (in line heights).
 _MAX_HEADING_LINES, _HEADING_GAP = 5, 1.5
+# Where nothing just above the first row names a column, how many rows up the
+# heading may stand, and how many column names make a line a heading.
+_HEADING_REACH, _COLUMN_NAMES = 4.0, 3
 # Share of a line's cells that must look like their column's values for a
 # line without a door number to be a row of the table.
 _VALUE_LIKE = 0.5
@@ -229,14 +232,24 @@ def _table_from(flat: list[TextItem], tags: list[TextItem],
 
     lines = _lines([i for i in flat if left <= i.cx <= right and i.cy < rows[0] - 1])
     body_top = _body_top(lines, spans, on_rows, rows, pitch)
-    heading = _heading_lines([ln for ln in lines if max(i.y1 for i in ln) <= body_top + 1],
-                             body_top)
+    above = [ln for ln in lines if max(i.y1 for i in ln) <= body_top + 1]
+    heading = _heading_lines(above, body_top)
+    header_bottom = body_top
+    if not any(_names_columns(ln) for ln in above[:len(heading)]):
+        # Nothing just above the first row names a column -- a floor label
+        # ("MAIN FLR.") and a blank ruled row stand between it and the
+        # headings. Read the headings from where they are, and stop the
+        # heading band at their foot, so the label is no column's name.
+        higher = _headings_above(above, body_top, pitch)
+        if higher:
+            heading = higher
+            header_bottom = max(i.y1 for i in heading[0]) + 1.0
     header_top = min((i.y0 for ln in heading for i in ln), default=body_top - pitch)
 
     spans = _with_empty_columns(spans, [i for ln in heading for i in ln
                                         if left <= i.cx <= right])
     bounds = [left] + [(a[1] + b[0]) / 2 for a, b in zip(spans, spans[1:])] + [right]
-    grid = TableGrid("aligned", left, right, header_top, body_top, bounds,
+    grid = TableGrid("aligned", left, right, header_top, header_bottom, bounds,
                      spans=spans, bottom=rows[-1] + pitch * 0.5 + _last_row_lines(
                          flat, spans, rows, pitch))
     return _Table(grid, spans, rows)
@@ -255,7 +268,8 @@ def _with_empty_columns(spans: list[tuple[float, float]],
     loose = [h for h in headings
              if not any(h.x1 > a and h.x0 < b for a, b in spans)
              and not any(o is not h and o.y0 > h.y0 + 1 and o.x1 > h.x0 and o.x0 < h.x1
-                         for o in headings)]
+                         for o in headings)
+             and not _over_gutter(h, spans, headings)]
     added: list[list[float]] = []
     for h in sorted(loose, key=lambda i: i.x0):
         if added and h.x0 <= added[-1][1]:
@@ -270,6 +284,26 @@ def _with_empty_columns(spans: list[tuple[float, float]],
         else:
             merged.append([a, b])
     return sorted(spans + [(a, b) for a, b in merged])
+
+
+def _over_gutter(h: TextItem, spans: list[tuple[float, float]],
+                 headings: list[TextItem]) -> bool:
+    """A group label centred over two columns, in the gap between them.
+
+    SIZE over WIDTH and HEIGHT stands between their values, touching neither
+    and with nothing directly under it -- yet the columns on both sides are
+    headed on a lower line. It heads them, not an empty column of its own.
+    """
+    left = [s for s in spans if s[1] <= h.x0]
+    right = [s for s in spans if s[0] >= h.x1]
+    if not left or not right:
+        return False
+
+    def headed_below(span: tuple[float, float]) -> bool:
+        return any(o.y0 > h.y1 - 1 and o.x1 > span[0] and o.x0 < span[1]
+                   for o in headings)
+
+    return headed_below(left[-1]) and headed_below(right[0])
 
 
 def _last_row_lines(flat: list[TextItem], spans: list[tuple[float, float]],
@@ -360,6 +394,32 @@ def _body_top(lines: list[list[TextItem]], spans: list[tuple[float, float]],
             break
         top = min(i.y0 for i in line) - 1.0
     return top
+
+
+def _names_columns(line: list[TextItem]) -> bool:
+    """Does this line name several of the table's columns?"""
+    from app.core.page_finder import _header_words_found
+
+    return len(_header_words_found([i.text for i in line])) >= _COLUMN_NAMES
+
+
+def _headings_above(lines: list[list[TextItem]], body_top: float, pitch: float
+                    ) -> list[list[TextItem]]:
+    """The heading a few rows up, past a floor label and blank rows.
+
+    Only a line that names columns starts it -- a stray note that far up is
+    not the heading. The lines stacked on it are read as usual.
+    """
+    for k, line in enumerate(lines):
+        foot = max(i.y1 for i in line)
+        if body_top - foot > pitch * _HEADING_REACH:
+            break
+        if _names_columns(line):
+            # The table's own name sits close above its group row; it names
+            # no column.
+            return [ln for ln in _heading_lines(lines[k:], foot)
+                    if not any("SCHEDULE" in i.text.upper() for i in ln)]
+    return []
 
 
 def _heading_lines(lines: list[list[TextItem]], body_top: float

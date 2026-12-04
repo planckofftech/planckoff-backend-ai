@@ -1204,7 +1204,11 @@ async def remove_schedule(document_id: str, schedule_id: str,
     remembered = True
     try:
         listed = store.removed_schedules(db, document_id)
-        listed.append({"page": schedule["page"], "title": schedule.get("title") or ""})
+        # The outline too, so drawing a box on this table later knows it for
+        # the one removed even where the box reads its caption differently.
+        listed.append({"page": schedule["page"], "title": schedule.get("title") or "",
+                       **{k: schedule.get(k) for k in
+                          ("box_x0", "box_y0", "box_x1", "box_y1")}})
         db.table("documents").update({"removed_schedules": listed}).eq(
             "id", document_id).execute()
     except Exception as exc:  # noqa: BLE001 - before db/034 has been run
@@ -1651,9 +1655,12 @@ async def audit_document(
 
     if background:
         running = store.latest_job(document_id, "plan")
-        if running and running["status"] == "reading":
+        # Waiting in the queue (db/042) counts as running: asking again while
+        # the set waits its turn must not queue a second pass behind it.
+        if running and running["status"] in ("reading", "queued"):
             return JSONResponse(status_code=status.HTTP_202_ACCEPTED,
-                                content={"job_id": running["id"], "status": "reading"})
+                                content={"job_id": running["id"],
+                                         "status": running["status"]})
         job_id = _plan_job(found["project_id"], document_id, key)
         _plan_pass_later(document_id, None, rows, schedule_page, job_id, key=key,
                          detect=detect, budget_usd=budget_usd)

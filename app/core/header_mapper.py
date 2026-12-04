@@ -74,7 +74,9 @@ HEADER_ALIASES: list[tuple[str, list[str]]] = [
     ("door_finish", ["FINISH", "DOOR FINISH", "FIN"]),
     ("threshold", ["THRESHOLD", "THRESH"]),
     ("fire_rating", ["F.R", "F_R", "FR", "RATING", "FIRE RATING", "LABEL",
-                     "FIRE RTG"]),
+                     "FIRE RTG",
+                     # Fire-resistance rating, as Canadian sets head it.
+                     "FRR", "FIRE RESISTANCE RATING"]),
     ("hw_set", ["HW", "HDW", "HDWE", "HW SET", "HARDWARE", "HARDWARE SET",
                 "HARDWARE GROUP", "HDW SET", "HDWE SET", "HW GROUP"]),
     # NOTE for "NOTE/REMARKS" (The Cannon), which only the prefix pass sees.
