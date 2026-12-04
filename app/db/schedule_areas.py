@@ -117,6 +117,15 @@ def _outline(row: dict) -> tuple[float, float, float, float] | None:
     return box if all(v is not None for v in box) else None
 
 
+def _share(a: tuple[float, float, float, float],
+           b: tuple[float, float, float, float]) -> float:
+    """How much of the smaller of two outlines both cover, 0 to 1."""
+    ix = max(0.0, min(a[2], b[2]) - max(a[0], b[0]))
+    iy = max(0.0, min(a[3], b[3]) - max(a[1], b[1]))
+    smaller = min((a[2] - a[0]) * (a[3] - a[1]), (b[2] - b[0]) * (b[3] - b[1]))
+    return ix * iy / smaller if smaller > 0 else 0.0
+
+
 def _listed(listed: list[dict], table: ScheduleTable, taken: set[str]) -> dict | None:
     """The table the schedule already lists that this box read, if any: on
     the same page, its outline mostly inside the box read's or the other way
@@ -129,13 +138,30 @@ def _listed(listed: list[dict], table: ScheduleTable, taken: set[str]) -> dict |
         b = _outline(row)
         if row.get("page") != table.page or b is None or row["id"] in taken:
             continue
-        ix = max(0.0, min(a[2], b[2]) - max(a[0], b[0]))
-        iy = max(0.0, min(a[3], b[3]) - max(a[1], b[1]))
-        smaller = min((a[2] - a[0]) * (a[3] - a[1]), (b[2] - b[0]) * (b[3] - b[1]))
-        share = ix * iy / smaller if smaller > 0 else 0.0
+        share = _share(a, b)
         if share >= _SAME_TABLE and share > most:
             best, most = row, share
     return best
+
+
+def _drawn_back(removed: dict, table: ScheduleTable) -> bool:
+    """Whether this box read is the removed table drawn around again.
+
+    The person drew a box on a schedule they removed: they want it back, and
+    nothing is asked. A box read seldom reads the caption exactly as the
+    whole-set read did -- often it reads none -- so the title alone missed it,
+    the table stayed on the removed list, and the next read of the whole set
+    dropped it again. Same page and the outlines overlap is enough; where
+    either has no outline (removed before outlines were kept), the page is.
+    """
+    if removed.get("page") != table.page:
+        return False
+    if store._same_schedule(removed, table.page, table.title):
+        return True
+    was = _outline(removed)
+    if was is None or table.box is None:
+        return True
+    return _share(was, (table.box.x0, table.box.y0, table.box.x1, table.box.y1)) >= _SAME_TABLE
 
 
 def _table_values(t: ScheduleTable, read_id: str) -> dict:
@@ -155,8 +181,7 @@ def _apply(db, document_id: str, org_id: str, read_id: str,
     # after all: their newer act wins. It comes off the removed list, so the
     # next read of the whole schedule keeps it too; undo puts it back.
     removed = store.removed_schedules(db, document_id)
-    wanted_back = [g for g in removed
-                   if any(store._same_schedule(g, t.page, t.title) for t in tables)]
+    wanted_back = [g for g in removed if any(_drawn_back(g, t) for t in tables)]
     if wanted_back:
         db.table("documents").update(
             {"removed_schedules": [g for g in removed if g not in wanted_back]}

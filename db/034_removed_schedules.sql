@@ -3,7 +3,8 @@
 --
 --     psql "$SUPABASE_DB_URL" -f db/034_removed_schedules.sql
 --
---   removed_schedules   [{page, title}] -- the page and the caption as printed.
+--   removed_schedules   [{page, title, box_x0..box_y1}] -- the page, the caption
+--                       as printed and, where it had one, the table's outline.
 --                       Written by DELETE /documents/{id}/schedules/{schedule_id};
 --                       cleared by DELETE /documents/{id}/removed-schedules.
 --
