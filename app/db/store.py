@@ -634,6 +634,61 @@ def schedule_link(document_id: str) -> str | None:
     return (got[0].get("schedule_document_id") or None) if got else None
 
 
+def schedule_sharing(document_id: str) -> dict[str, Any] | None:
+    """The sets that share one door schedule with this one -- the set whose
+    schedule it is, and the drawings linked to it -- or None where this set
+    shares it with no other.
+
+    TRWD's A-601, in Volume I, lists the doors of both buildings; Volume I
+    draws RC1's six and Volume II, linked to it, CC1's six. Each alone has
+    half the schedule on its plans, and is wrong to say so.
+
+    {"schedule_document_id": id, "sets": [{"id", "filename"}, ...]}, the
+    schedule's own set first.
+    """
+    try:
+        db = client()
+        got = (db.table("documents").select("id, schedule_document_id")
+               .eq("id", document_id).execute().data)
+        if not got:
+            return None
+        schedule = got[0].get("schedule_document_id") or document_id
+        sets = (db.table("documents").select("id, filename, schedule_document_id")
+                .eq("status", "active")
+                .or_(f"id.eq.{schedule},schedule_document_id.eq.{schedule}")
+                .order("created_at").execute().data or [])
+    except NoDatabase:
+        return None
+    except Exception as exc:  # noqa: BLE001 - before db/041 there is no link
+        log.info("db: schedule sharing not read: %s", exc)
+        return None
+    if len(sets) < 2 or not any(s["id"] == schedule for s in sets):
+        return None
+    sets.sort(key=lambda s: s["id"] != schedule)
+    return {"schedule_document_id": schedule,
+            "sets": [{"id": s["id"], "filename": s.get("filename")} for s in sets]}
+
+
+def placed_tags(document_ids: list[str]) -> dict[str, set[str]]:
+    """Each door number boxed on these sets' plans, and the sets it is boxed
+    on -- by the system or by a person."""
+    if not document_ids:
+        return {}
+    db = client()
+    out: dict[str, set[str]] = {}
+    for table in ("detections", "manual_detections"):
+        try:
+            rows = (db.table(table).select("document_id, door_tag")
+                    .in_("document_id", document_ids).execute().data or [])
+        except Exception as exc:  # noqa: BLE001 - one kind of box is still an answer
+            log.info("db: %s not read for placing: %s", table, exc)
+            continue
+        for r in rows:
+            if r.get("door_tag"):
+                out.setdefault(r["door_tag"], set()).add(r["document_id"])
+    return out
+
+
 def link_schedule(document_id: str, schedule_document_id: str) -> bool:
     """Record what a reading found: these drawings' doors are in that set's
     schedule. Left alone once a person has decided. True if stored."""
