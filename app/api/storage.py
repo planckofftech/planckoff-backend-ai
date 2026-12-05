@@ -368,6 +368,14 @@ async def reading_job(job_id: str, _key: str = Depends(require_api_key)):
         "id", "status", "message", "document_id", "doors", "filename", "kind",
         "created_at", "updated_at")}
     found["needs_review"] = bool(job.get("needs_review"))
+    if job.get("kind") == "plan" and job.get("status") == "ready" and job.get("document_id"):
+        # Counted across the sets sharing the schedule, as the document's
+        # plan_status is -- see _plan_status.
+        db = _db()
+        own = (db.table("doors_current").select("door_tag, source")
+               .eq("document_id", job["document_id"]).execute().data or [])
+        found["message"], found["needs_review"] = _counted_across(
+            job, _shared_schedule(db, job["document_id"], own))
     # A read waiting its turn in the queue (db/042) is reported as reading, as
     # it always was; `waiting` says it has not started.
     found["waiting"] = found["status"] == "queued"
@@ -1001,8 +1009,10 @@ async def stored_document(
     # Every page of the set, for choosing pages to read again. `sheets` is only
     # the door plans; this is all of them, with the ones no text could be read
     # from marked `unreadable`. Empty until the set's next plan pass.
+    shared = _shared_schedule(db, document_id, doors)
     out = {"document": found.data[0], "doors": doors, "sheets": sheets,
-           "schedules": schedules, "pages": store.document_pages(document_id)}
+           "schedules": schedules, "pages": store.document_pages(document_id),
+           "shared_schedule": shared and shared["sets"]}
     if detections:
         measured = (db.table("detections").select("*")
                     .eq("document_id", document_id).execute().data)
@@ -1025,7 +1035,7 @@ async def stored_document(
         out["detections"] = markers.add(
             _name_the_counted_sheet(measured + placed, sheets), sheets)
         out["suppressed"] = len(store.tombstones(document_id))
-    out["plan_status"] = _plan_status(document_id)
+    out["plan_status"] = _plan_status(document_id, shared)
     # Pages a person removed: left out of the plan view, offered for undo.
     # Their boxes are already gone from `detections`.
     out["removed_pages"] = removed_pages.listed(document_id)
@@ -1040,17 +1050,87 @@ def _removed_detail(gone: list[int]) -> str:
             f"Pages {named} were removed from this set. Put them back to read them.")
 
 
-def _plan_status(document_id: str) -> dict[str, Any] | None:
+def _shared_schedule(db, document_id: str, doors: list[dict]) -> dict | None:
+    """Where this set shares its door schedule with other sets, make its doors
+    say so, in place, and return what the plan status needs; else None.
+
+    TRWD's A-601, in Volume I, schedules both buildings' doors. Volume I's
+    plans draw RC1's six, Volume II's -- linked to it -- CC1's six. Read one
+    set at a time, Volume I listed CC1's doors as on no plan, and Volume II,
+    with no schedule rows of its own, listed no doors at all. So:
+
+    - a set of drawings is given the doors of the schedule it is linked to,
+      each still carrying its own `document_id` -- the schedule's set, where
+      a correction to it goes;
+    - every door gets `placed_on`, the sets sharing the schedule whose plans
+      box it, by id and file name.
+
+    A set sharing its schedule with no other is left exactly as it was.
+    """
+    try:
+        shared = store.schedule_sharing(document_id)
+        if not shared:
+            return None
+        schedule = shared["schedule_document_id"]
+        if schedule != document_id and not any(
+                d.get("source", "schedule") == "schedule" for d in doors):
+            own = {d.get("door_tag") for d in doors}
+            doors[:0] = [d for d in (db.table("doors_current").select("*")
+                                     .eq("document_id", schedule)
+                                     .order("row_index").execute().data or [])
+                         if d.get("door_tag") not in own]
+        names = {s["id"]: s.get("filename") for s in shared["sets"]}
+        placed = store.placed_tags(list(names))
+    except Exception as exc:  # noqa: BLE001 - the set reads as it always did
+        log.info("shared schedule not read for %s: %s", document_id, exc)
+        return None
+    for door in doors:
+        on = placed.get(door.get("door_tag") or "", set())
+        door["placed_on"] = [{"document_id": i, "filename": names[i]}
+                             for i in names if i in on]
+    scheduled = {d["door_tag"] for d in doors
+                 if d.get("door_tag") and d.get("source", "schedule") == "schedule"}
+    return {**shared, "scheduled": len(scheduled),
+            "placed": len({t for t in scheduled if t in placed})}
+
+
+def _counted_across(job: dict, shared: dict | None) -> tuple[str | None, bool]:
+    """A finished plan job's message and needs_review, with its count of doors
+    placed taken across the sets sharing the schedule -- see _plan_status.
+
+    Only that count is replaced; anything else the pass said -- part of a
+    sheet not read -- stands."""
+    message = job.get("message")
+    needs_review = bool(job.get("needs_review"))
+    if not shared or job.get("status") != "ready" or not shared["scheduled"]:
+        return message, needs_review
+    said = review.plans(int(job.get("doors") or 0), shared["scheduled"])
+    if not said or not (message or "").startswith(said):
+        return message, needs_review
+    now = review.plans(shared["placed"], shared["scheduled"])
+    rest = (message or "")[len(said):].strip()
+    message = " ".join(m for m in (now, rest) if m) or None
+    return message, bool(message)
+
+
+def _plan_status(document_id: str, shared: dict | None = None) -> dict[str, Any] | None:
     """How the document's latest plan pass is going, or None if none was
-    recorded: reading while it runs, then ready (doors located) or failed."""
+    recorded: reading while it runs, then ready (doors located) or failed.
+
+    `shared`, from _shared_schedule: the doors placed are counted across every
+    set sharing the schedule, as they stand now. Each pass counted only its
+    own set, so both TRWD volumes said "6 of 12 doors were placed" with all
+    twelve placed -- and a count kept on one set's job goes stale the moment
+    another set's pass finishes."""
     try:
         job = store.latest_job(document_id, "plan")
     except Exception:  # noqa: BLE001 - a status is not worth failing the read
         return None
     if job is None:
         return None
-    return {"job_id": job["id"], "status": job["status"], "message": job.get("message"),
-            "needs_review": bool(job.get("needs_review")),
+    message, needs_review = _counted_across(job, shared)
+    return {"job_id": job["id"], "status": job["status"], "message": message,
+            "needs_review": needs_review,
             "located": job.get("doors"), "started_at": job.get("created_at"),
             "updated_at": job.get("updated_at")}
 
