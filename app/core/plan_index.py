@@ -79,6 +79,10 @@ _NOT_A_FLOOR_PLAN = (
     "GRADING", "PAVING", "DRAINAGE", "UTILITY", "EROSION", "KEY PLAN",
     "HARDSCAPE",
     "PLAN DETAIL", "SLAB", "TRUSS", "PLUMBING", "MECHANICAL", "ELECTRICAL",
+    # Named on its own, since a building named for a trade no longer counts
+    # as the trade (see PlanSheet.is_floor_plan): TRWD titles its ductwork
+    # ELECTRICAL BUILDING HVAC PLAN.
+    "HVAC",
     # The building as it stands today, not as it will be built. Its doors are
     # the ones coming out, and the schedule is about the ones going in. One set
     # titles these "EXISTING CONDITIONS & DEMOLITION - FLOOR PLAN", so this
@@ -141,6 +145,9 @@ _ONE_PART_OF_IT = (
 # sheets, and would do the same for PLANT, PLANE and PLANNED, all of which
 # appear in the specification pages of these sets.
 _SAYS_PLAN = re.compile(r"\bPLANS?\b")
+# "ELECTRICAL BUILDING", "MECHANICAL BUILDING": a building named for what it
+# houses -- see PlanSheet.is_floor_plan.
+_BUILDING_NAMED = re.compile(r"\b(?:PLUMBING|MECHANICAL|ELECTRICAL)\s+(?=BUILDINGS?\b)")
 # Which storey a sheet draws. A set names the same thing several ways -- "LEVEL
 # 1", "LEVEL 01", "FIRST FLOOR" -- and a building's doors belong to a storey,
 # not to a sheet number, so this is what the audit groups by.
@@ -306,7 +313,12 @@ class PlanSheet:
         trade -- so it loses too, but only if the title does not also say it is
         the floor plan, because sets that combine the two exist.
         """
-        title = self.title.upper()
+        # A trade word before BUILDING names the building, not the trade's
+        # plan: TRWD's architect titles every sheet of its ELECTRICAL BUILDING
+        # so, AA-101 ELECTRICAL BUILDING FLOOR PLAN among them, and the word
+        # ELECTRICAL threw out the one plan its doors are drawn on. The trade's
+        # own plans are kept out by their sheet numbers, E, M and P.
+        title = _BUILDING_NAMED.sub("", self.title.upper())
         if not _SAYS_PLAN.search(title):
             return False
         # One sheet, two drawings. "FLOOR PLAN AND REFLECTED CEILING PLAN" is a
@@ -589,11 +601,19 @@ def index_sheets(doc: PdfDoc, *, by_index: bool = True) -> list[PlanSheet]:
         covered = {s.page for s in from_toc}
         rest = [sheet_of(doc, page) for page in range(1, doc.page_count + 1)
                 if page not in covered]
-        sheets = sorted(from_toc + rest, key=lambda s: s.page)
-    else:
-        log.info("plan_index: no usable outline; reading %d title blocks",
-                 doc.page_count)
-        sheets = [sheet_of(doc, page) for page in range(1, doc.page_count + 1)]
+        # The cover index names only the pages the outline leaves out. The
+        # outline is the set's own list; the index is read off a drawing, by
+        # OCR where it is a picture, and is wrong where the outline is not.
+        # TRWD Volume I's outline names page 67 AA-101 ELECTRICAL BUILDING
+        # FLOOR PLAN; its scanned index renamed it AA-501 "ELI", the sheet no
+        # longer read as a floor plan, and its six doors were found but never
+        # boxed. With nothing left out the index is not read at all.
+        if by_index and rest:
+            rest = _named_by_index(doc, rest)
+        return sorted(from_toc + rest, key=lambda s: s.page)
+    log.info("plan_index: no usable outline; reading %d title blocks",
+             doc.page_count)
+    sheets = [sheet_of(doc, page) for page in range(1, doc.page_count + 1)]
     return _named_by_index(doc, sheets) if by_index else sheets
 
 
