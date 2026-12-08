@@ -71,14 +71,18 @@ HEADER_ALIASES: list[tuple[str, list[str]]] = [
                        "DOOR FACE MATL", "DOOR FACE MATERIAL", "FACE MATL",
                        "FACE MATERIAL",
                        "MATERIAL", "MATL", "MAT L", "DOOR MAT", "DR MAT", "MAT"]),
-    ("door_finish", ["FINISH", "DOOR FINISH", "FIN"]),
+    ("door_finish", ["FINISH", "DOOR FINISH", "FIN", "DOOR FIN", "DR FIN"]),
     ("threshold", ["THRESHOLD", "THRESH"]),
     ("fire_rating", ["F.R", "F_R", "FR", "RATING", "FIRE RATING", "LABEL",
                      "FIRE RTG",
                      # Fire-resistance rating, as Canadian sets head it.
-                     "FRR", "FIRE RESISTANCE RATING"]),
+                     "FRR", "FIRE RESISTANCE RATING",
+                     # The fire label, by the lab that issues it in Canada
+                     # and the US.
+                     "ULC LABEL", "UL LABEL"]),
     ("hw_set", ["HW", "HDW", "HDWE", "HW SET", "HARDWARE", "HARDWARE SET",
-                "HARDWARE GROUP", "HDW SET", "HDWE SET", "HW GROUP"]),
+                "HARDWARE GROUP", "HDW SET", "HDWE SET", "HW GROUP",
+                "HDWR", "HDWR SET", "HDWR GROUP"]),
     # NOTE for "NOTE/REMARKS" (The Cannon), which only the prefix pass sees.
     ("comments", ["COMMENTS", "REMARKS", "NOTES", "COMMENT", "NOTE"]),
 ]
@@ -158,6 +162,10 @@ def normalize(header: str) -> str:
 # "DOOR DESIGN MATERIAL" is the door's material; with the band in the way no
 # alias matched it, and six of ESC's thirteen columns went to extra.
 _GROUP_WORDS = frozenset({"DESIGN", "INFORMATION", "INFO", "DATA"})
+# A group named in the plural is still the door's or the frame's: DOORS over
+# MATERIAL, FINISH and TYPE. Read as printed, "DOORS MATERIAL" matched no alias
+# and both groups' six columns went to extra on one sheet.
+_PLURAL_GROUP = {"DOORS": "DOOR", "FRAMES": "FRAME"}
 # Words that make a thickness something other than the door's.
 _NOT_THE_DOORS = ("FRAME", "WALL", "JAMB", "GLASS", "GLAZING", "LITE")
 
@@ -165,7 +173,7 @@ _NOT_THE_DOORS = ("FRAME", "WALL", "JAMB", "GLASS", "GLAZING", "LITE")
 def without_group(text: str) -> str:
     """A normalized heading without its group words, and without the word
     the group repeated: "DOOR DESIGN DOOR TYPE" -> "DOOR TYPE"."""
-    words = [w for w in text.split() if w not in _GROUP_WORDS]
+    words = [_PLURAL_GROUP.get(w, w) for w in text.split() if w not in _GROUP_WORDS]
     out = [w for i, w in enumerate(words) if i == 0 or w != words[i - 1]]
     return " ".join(out)
 
@@ -307,6 +315,48 @@ def map_headers(headers: list[str],
 
     unmapped = [headers[i] for i, f in enumerate(mapped) if f is None and headers[i]]
     return mapped, unmapped
+
+
+# A heading that names several columns at once, as dimensions do: "W x H x T"
+# printed once across the three columns that hold them.
+_DIMENSION_LIST = re.compile(r"^(.*?)\s*\b([A-Z]{1,6}(?:\s+[X×]\s+[A-Z]{1,6})+)\s*$",
+                             re.I)
+_DIMENSION_WORDS = {"W": "WIDTH", "H": "HEIGHT", "T": "THICKNESS",
+                    "THK": "THICKNESS", "WD": "WIDTH", "HT": "HEIGHT"}
+
+
+def split_shared_headings(headers: list[str]) -> list[str]:
+    """Give each column its own part of a heading printed across several.
+
+    One sheet heads its size columns NOMINAL DOOR SIZE with "W x H x T" set
+    once beneath, spanning all three. Every one of the three columns was then
+    called "NOMINAL DOOR SIZE W x H x T", none mapped to a width or a height,
+    and since the three were named alike they shared one key in `extra` --
+    only the thickness survived, and every door in the set had no size.
+
+    The heading says how it divides: as many parts joined by "x" as there are
+    neighbouring columns carrying it. Where those counts agree, column k takes
+    part k. Where they do not, the heading is left alone -- it is not ours to
+    guess which part went missing.
+    """
+    out = list(headers)
+    i = 0
+    while i < len(out):
+        j = i
+        while j + 1 < len(out) and out[j + 1] == out[i]:
+            j += 1
+        count = j - i + 1
+        match = _DIMENSION_LIST.match(re.sub(r"\s+", " ", out[i].strip())) \
+            if count > 1 and out[i].strip() else None
+        if match:
+            parts = re.split(r"\s+[X×]\s+", match.group(2), flags=re.I)
+            if len(parts) == count:
+                prefix = match.group(1).strip()
+                for k, part in enumerate(parts):
+                    word = _DIMENSION_WORDS.get(part.upper(), part.upper())
+                    out[i + k] = f"{prefix} {word}".strip()
+        i = j + 1
+    return out
 
 
 def _says_word(text: str, word: str) -> bool:
@@ -453,7 +503,28 @@ def settle_with_values(mapped: list[str | None], headers: list[str],
 def size_pair(text: str) -> tuple[str, str] | None:
     """The width and height in a cell holding both, as written."""
     found = _SIZE_PAIR.match(text or "")
-    return (found.group(1), found.group(2)) if found else None
+    return (found.group(1), _size_third(found.group(2))[0]) if found else None
+
+
+def size_thickness(text: str) -> str:
+    """The thickness a size cell writes after its width and height, or "".
+
+    One cell can carry all three -- 3'-6"X7'-0"X1 3/4", 3'-2" x 7'-0" x
+    1 3/4" -- and reading it as a pair took everything after the first "x" as
+    the height, so every door on one sheet was 7'-0"X1 3/4" high and had no
+    thickness at all.
+    """
+    found = _SIZE_PAIR.match(text or "")
+    return _size_third(found.group(2))[1] if found else ""
+
+
+# What follows the width: the height, then perhaps "x" and the thickness.
+_SIZE_REST = re.compile(r"^(.*?\S)\s*[xX×]\s*(\d.*?)\s*$")
+
+
+def _size_third(rest: str) -> tuple[str, str]:
+    found = _SIZE_REST.match(rest)
+    return (found.group(1), found.group(2)) if found else (rest, "")
 
 
 def unmapped_headers(headers: list[str], mapped: list[str | None]) -> list[str]:

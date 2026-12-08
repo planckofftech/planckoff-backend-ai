@@ -809,10 +809,64 @@ def _bottom_heading_line(headers: list[TextItem]) -> list[TextItem]:
     return [h for h in headers if h.cy >= floor]
 
 
+def _ruled_box_edge(horizontal: list[Segment], left: float, right: float,
+                    y: float, above: bool) -> float | None:
+    """The nearest rule above (or below) y that runs the table's full width."""
+    need = (right - left) * _ROW_LINE_COVERAGE
+    rules = [pos for pos, segs in _group_by_pos(horizontal, _MERGE_TOL)
+             if _coverage(segs, left, right) >= need]
+    if above:
+        return max((p for p in rules if p <= y), default=None)
+    return min((p for p in rules if p > y), default=None)
+
+
+def _own_headings(items: list[TextItem], rulings: Rulings,
+                  headers: list[TextItem], header_y: float, tag_x: float
+                  ) -> tuple[list[TextItem], tuple[float, float] | None]:
+    """This table's heading cells, where the header run has strayed into a
+    neighbour -- and the table's own width, for reading its values.
+
+    Schedules printed side by side share their heading lines, and the gap
+    between two of them can be no wider than a gap inside either, so the run
+    of cells along the header line walks from one table into the next. Where
+    the door-number heading stands on a line of its own -- the column names
+    one line lower, group headings above -- that line holds nothing of this
+    table but DOOR #, and the run is the previous table's last headings plus
+    our first. One sheet prints three schedules across, each headed so: the
+    middle one was read across both its own columns and the left-hand
+    table's, its rows were the left-hand table's doors, and its 120 doors
+    were dropped as a second reading of the first.
+
+    The row rules settle it, as they do in `_ruled_grid`: they stop at the
+    table's border. Where the run reaches past them, the headings are taken
+    from inside the table's own ruled heading box instead -- every line of
+    it, between the full-width rule above the header line and the first one
+    below it. Where the run stays inside, nothing changes.
+    """
+    bottom = max(h.y1 for h in headers)
+    span = _row_rule_span(rulings.horizontal, tag_x, bottom)
+    if span is None or span[1] - span[0] < 100:
+        return headers, None
+    left, right = span[0] - _MERGE_TOL, span[1] + _MERGE_TOL
+    if all(left <= h.cx <= right for h in headers):
+        return headers, None
+    inside = [h for h in headers if left <= h.cx <= right]
+    top = _ruled_box_edge(rulings.horizontal, span[0], span[1], header_y + 1, True)
+    foot = _ruled_box_edge(rulings.horizontal, span[0], span[1],
+                           header_y + _HEADER_BAND, False)
+    if top is not None and foot is not None:
+        boxed = [i for i in upright(items)
+                 if left <= i.cx <= right and i.y0 >= top - 1 and i.y1 <= foot + 1]
+        if len(boxed) >= _MIN_HEADING_CELLS:
+            return boxed, span
+    return (inside or headers), span
+
+
 def locate_table(items: list[TextItem], rulings: Rulings, header_y: float,
                  tag_x: float) -> tuple[TableGrid, list[TextItem]]:
     """Returns the grid and the header cells it was built from."""
     headers = header_items(items, header_y, tag_x)
+    headers, own_span = _own_headings(items, rulings, headers, header_y, tag_x)
     # Where the header run overshot into the table, give the surplus row back.
     #
     # Not attempted here: the case where the run lands *entirely* on the first
@@ -839,13 +893,32 @@ def locate_table(items: list[TextItem], rulings: Rulings, header_y: float,
         if len(leaf) < len(headers):
             grid = _ruled_grid(leaf, items, rulings, tag_x)
     if grid is not None:
+        walked = list(grid.row_bounds)
         _trim_to_tagged_rows(grid, items, tag_x)
+        # The column rules that start under a group heading are measured over
+        # the table's body -- see _with_body_rules -- and the body was taken as
+        # far as the row rules ran, which can be past the table into whatever
+        # is ruled beneath it. Those rows have rules of their own, so a rule
+        # running the full height of the real table covered too little of the
+        # walk to count: a suite door schedule with two ruled rows under it
+        # read DOOR over TYPE, MAT. and FIN. as one column, and its sizes as
+        # "610 2135 35". Measured again over the rows that hold doors.
+        if grid.mode == "ruled" and len(grid.row_bounds) < len(walked):
+            grid.col_bounds = _with_body_rules(
+                grid.col_bounds, rulings, grid.left, grid.right,
+                grid.row_bounds[0], grid.row_bounds[-1])
         return grid, headers
     # No column rules: read the table from its values -- see aligned_table.
     # The heading-led reading stays only for a table too short to read that way.
     from app.core.aligned_table import aligned_grid
 
-    grid = aligned_grid(items, tag_x, header_y) or _banded_grid(headers, items, header_y)
+    # Read only this table's values where its neighbour shares the page width
+    # -- see _own_headings. Rows printed level with the next table's rows
+    # otherwise line up with them and are read as one row.
+    own = items if own_span is None else [
+        i for i in items
+        if own_span[0] - _MERGE_TOL <= i.cx <= own_span[1] + _MERGE_TOL]
+    grid = aligned_grid(own, tag_x, header_y) or _banded_grid(headers, own, header_y)
     return grid, headers
 
 
