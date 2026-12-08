@@ -23,6 +23,36 @@ from app.core.pdf_doc import PdfDoc, TextItem, upright
 
 TAG_RE = re.compile(r"^(?=.*\d)[A-Z0-9]{1,6}(?:[-.][A-Z0-9]{1,4})?$", re.I)
 
+# A door mark written as a word and a short key: "TYPE A", "TYPE E1".
+_KEYED_MARK = re.compile(r"^([A-Z]{2,8})\s+([A-Z0-9]{1,3})$", re.I)
+# Distinct keys behind one word before the word reads as a series of marks.
+_MIN_KEYED_SERIES = 3
+
+
+def keyed_marks(texts) -> set[str]:
+    """The texts that are door marks written as one word and a key.
+
+    A suite door schedule numbers its doors by type -- "TYPE A" to "TYPE F3"
+    -- because every suite repeats them, and the suite plans tag each door the
+    same way. Neither half is a door number to `TAG_RE`: the word has no
+    digit and the mark has a space. So the schedule read as a list of
+    captions, and only the five keys that happened to carry a digit survived
+    of ten.
+
+    What tells such a mark from a caption is the series, not the words. The
+    same word stands in front of several different short keys, the way a
+    column of door numbers runs, while a caption -- "FIRST FLOOR", "NOTE" --
+    is printed once. Returned as the stripped texts, upper-cased.
+    """
+    series: dict[str, set[str]] = defaultdict(set)
+    for text in texts:
+        found = _KEYED_MARK.match((text or "").strip())
+        if found:
+            series[found.group(1).upper()].add(
+                f"{found.group(1)} {found.group(2)}".upper())
+    return {mark for marks in series.values()
+            if len(marks) >= _MIN_KEYED_SERIES for mark in marks}
+
 HEADER_WORDS = (
     "WIDTH", "HEIGHT", "TYPE", "MATERIAL", "FINISH", "FRAME", "THRESHOLD",
     "RATING", "F.R", "F_R", "HW", "HARDWARE", "COMMENTS", "REMARKS", "MARK",
@@ -56,7 +86,7 @@ _ABBREVIATIONS = {
     "HGT": "HEIGHT", "HT": "HEIGHT",
     "WD": "WIDTH", "WID": "WIDTH",
     "FRM": "FRAME",
-    "HDW": "HARDWARE", "HDWE": "HARDWARE",
+    "HDW": "HARDWARE", "HDWE": "HARDWARE", "HDWR": "HARDWARE",
     "RM": "ROOM", "LOC": "LOCATION",
     "DTL": "DETAIL", "DET": "DETAIL",
     "GLZ": "GLAZING", "THRESH": "THRESHOLD",
@@ -153,6 +183,8 @@ class PageCandidate:
 # heading as "Door" over "Number", so neither line says "DOOR NO".
 _TABLE_START_TEXT = frozenset({
     "NO", "NUMBER", "DOOR NO", "DOOR NUMBER", "MARK", "DOOR MARK", "DR NO",
+    # "#" is "number" -- the door-number column is as often headed DOOR #.
+    "DOOR #",
 })
 
 
@@ -523,6 +555,15 @@ def _judge(horizontal: list[TextItem], band: list[TextItem], words: set[str],
             door_run, door_x = _longest_x_run(listed, doors)
             if door_run >= min_tag_run:
                 tag_x = door_x
+    # Or in marks written as a word and a key -- "TYPE A" -- see keyed_marks.
+    # Counted like listed doors: for whether a door column stands here, not
+    # for the page's score.
+    if max(tag_run, door_run) < min_tag_run:
+        keyed = keyed_marks(i.text for i in below)
+        marked = [i for i in below if " ".join(i.text.split()).upper() in keyed]
+        keyed_run, keyed_x = _longest_x_run(marked)
+        if keyed_run >= min_tag_run:
+            door_run, tag_x = keyed_run, keyed_x
 
     # What a band may borrow from the rest of its table's header -- see
     # `_pooled` -- depends on what stands under it.

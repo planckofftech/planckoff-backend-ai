@@ -39,6 +39,15 @@ def _spanned_columns(grid: TableGrid, vertical_groups, item: TextItem) -> list[i
         pos for pos, segs in vertical_groups
         if _coverage(segs, item.y0, item.y1) >= height * _COL_LINE_COVERAGE
     ]
+    # A rule drawn through the heading itself means the heading is not over
+    # the columns either side of it -- a group heading never has a rule drawn
+    # through it. It is text that ran past its column's edge: "ULC LABEL" on
+    # one sheet ended 3 points beyond its rule, was read as heading the next
+    # column too, and that column became "ULC LABEL LP LOCK FUNCTION". It
+    # heads the column most of it stands in.
+    if any(item.x0 + 1 < x < item.x1 - 1 for x in crossing):
+        col = grid.column_of(item.cx)
+        return [] if col is None else [col]
     left = max((x for x in crossing if x <= item.x0 + 1), default=None)
     right = min((x for x in crossing if x >= item.x1 - 1), default=None)
     if left is None or right is None:

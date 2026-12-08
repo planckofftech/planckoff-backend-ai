@@ -99,7 +99,10 @@ def _names_doors(rows: list[DoorRow]) -> bool:
         return False
     if len(set(tags)) * 2 < len(tags):
         return False
-    return sum(bool(page_finder.TAG_RE.match(t)) for t in tags) * 2 >= len(tags)
+    keyed = page_finder.keyed_marks(tags)
+    return sum(bool(page_finder.TAG_RE.match(t))
+               or " ".join(t.split()).upper() in keyed
+               for t in tags) * 2 >= len(tags)
 
 
 def looks_like_a_schedule(mapped: list[str | None], headers: list[str],
@@ -277,7 +280,8 @@ def extract_page(doc: PdfDoc, candidate: PageCandidate,
         bounds = None
 
     _title_top, title = table_title(grid, items, rulings)
-    header_strings = cell_mapper.header_texts(grid, headers, items, rulings)
+    header_strings = header_mapper.split_shared_headings(
+        cell_mapper.header_texts(grid, headers, items, rulings))
     mapped, unmapped = header_mapper.map_headers(header_strings, header_overrides)
     tag_col = header_mapper.tag_column_index(mapped)
 
@@ -319,6 +323,10 @@ def extract_page(doc: PdfDoc, candidate: PageCandidate,
     # another. That is what the band is for: every door under "LEVEL 08" is on
     # level 8, and the rows themselves never say so.
     band = ""
+    # Door marks written as a word and a key -- "TYPE A" -- are doors, not the
+    # captions a letters-only mark otherwise is. See page_finder.keyed_marks.
+    keyed = page_finder.keyed_marks(
+        columns[tag_col] if tag_col is not None and tag_col < len(columns) else [])
     for cells in raw_rows:
         if _is_band(cells):
             band = next(c.strip() for c in cells if c.strip())
@@ -347,14 +355,18 @@ def extract_page(doc: PdfDoc, candidate: PageCandidate,
             elif idx < len(header_strings):
                 extra[header_mapper.extra_key(header_strings[idx], idx)] = text
         # A second line of the heading, wearing a door's clothes.
-        if _is_heading_row(values.get("door_tag", "")):
+        tag = values.get("door_tag", "")
+        if _is_heading_row(tag) and " ".join(tag.split()).upper() not in keyed:
             continue
         if size_col is not None:
-            pair = header_mapper.size_pair(cells[size_col]
-                                           if size_col < len(cells) else "")
+            sized_cell = cells[size_col] if size_col < len(cells) else ""
+            pair = header_mapper.size_pair(sized_cell)
             for field, part in zip(("door_width", "door_height"), pair or ()):
                 if not values.get(field):
                     values[field] = part
+            thick = header_mapper.size_thickness(sized_cell)
+            if thick and not values.get("door_thickness"):
+                values["door_thickness"] = thick
         for field in ("door_width", "door_height"):
             sized = _bare_millimetres(values.get(field, ""))
             if sized:

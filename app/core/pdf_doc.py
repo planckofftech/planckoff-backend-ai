@@ -154,6 +154,56 @@ def _without_text_frames(rulings: Rulings, items: list) -> Rulings:
         return rulings
     return Rulings([s for s in rulings.vertical if id(s) not in framed],
                    rulings.horizontal)
+
+
+# How far a stroke may stand outside the text it draws (pt).
+_GLYPH_IN = 0.5
+# Width of the buckets the text is indexed by, for the containment test (pt).
+_GLYPH_BUCKET = 50
+
+
+def _without_glyph_strokes(rulings: Rulings, items: list) -> Rulings:
+    """The page's lines less the letters drawn as lines.
+
+    A CAD export can write its text twice: once as text, and once as the
+    strokes of the plotter font, every letter a handful of short lines. One
+    door schedule's sheet carried 15,464 vertical lines, 14,971 of them inside
+    a word. Each upright stroke of a letter stood where a column rule might,
+    the heading row was crossed by hundreds of them, and the fifteen-column
+    table read as 82 columns: "DOOR NO." four times, "FROM ROOM" nine, and
+    every door's values in columns no heading named.
+
+    A rule of the table is never wholly inside one piece of text -- it runs
+    past the word, through the cell or the table -- while a letter's stroke
+    never leaves it. That is the whole test, so a table's own lines, however
+    short, are kept wherever they stand clear of the text.
+    """
+    if not items:
+        return rulings
+    by_x: dict[int, list] = {}
+    by_y: dict[int, list] = {}
+    for item in items:
+        if not item.text.strip():
+            continue
+        for k in range(int(item.x0) // _GLYPH_BUCKET, int(item.x1) // _GLYPH_BUCKET + 1):
+            by_x.setdefault(k, []).append(item)
+        for k in range(int(item.y0) // _GLYPH_BUCKET, int(item.y1) // _GLYPH_BUCKET + 1):
+            by_y.setdefault(k, []).append(item)
+
+    def in_text(across: float, lo: float, hi: float, vertical: bool) -> bool:
+        for item in (by_x if vertical else by_y).get(int(across) // _GLYPH_BUCKET, ()):
+            a0, a1, b0, b1 = ((item.x0, item.x1, item.y0, item.y1) if vertical
+                              else (item.y0, item.y1, item.x0, item.x1))
+            if (a0 - _GLYPH_IN <= across <= a1 + _GLYPH_IN
+                    and b0 - _GLYPH_IN <= lo and hi <= b1 + _GLYPH_IN):
+                return True
+        return False
+
+    return Rulings(
+        [s for s in rulings.vertical if not in_text(s.pos, s.start, s.end, True)],
+        [s for s in rulings.horizontal if not in_text(s.pos, s.start, s.end, False)])
+
+
 # Segments shorter than this are noise (hatching, arrowheads, glyph strokes).
 _MIN_SEG_LEN = 2.0
 
@@ -709,7 +759,10 @@ class PdfDoc:
             items = self.text_items(page_index)
         except Exception:  # noqa: BLE001 - without the text, keep every line
             items = []
-        return _without_text_frames(Rulings(vertical, horizontal), items)
+        # Frames first: a frame hugging its word can stand inside the glyph
+        # test's margin, and the frame test needs its top and bottom to see it.
+        return _without_glyph_strokes(
+            _without_text_frames(Rulings(vertical, horizontal), items), items)
 
     def render_png(
         self, page_index: int, dpi: int = 200, clip: tuple[float, float, float, float] | None = None
