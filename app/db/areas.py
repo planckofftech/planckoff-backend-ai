@@ -37,6 +37,13 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _centre_of(row: dict) -> tuple[float, float]:
+    """A box's centre, rounded as `store.box_key` rounds it: where one of
+    several boxes of the same mark on a sheet stands."""
+    return (round(((row.get("x0") or 0) + (row.get("x1") or 0)) / 2, 3),
+            round(((row.get("y0") or 0) + (row.get("y1") or 0)) / 2, 3))
+
+
 def _box(row: dict) -> tuple[float, float, float, float]:
     return (row.get("x0") or 0.0, row.get("y0") or 0.0,
             row.get("x1") or 0.0, row.get("y1") or 0.0)
@@ -115,21 +122,21 @@ def save(document_id: str, area_id: str, audit: PlanAudit,
         page_of = {v: k for k, v in sheet_id.items()}
 
         dead = store.tombstones(document_id)
-        hand = {(m["page"], m["door_tag"]) for m in store.manual_detections(document_id)
-                if m.get("door_tag")}
+        hand = [m for m in store.manual_detections(document_id) if m.get("door_tag")]
+        positioned = store.by_position(audit)
         rows, seen = [], set()
         for door in audit.detected:
             page = door.location.page
             if page not in sheet_id:
                 continue
-            if dead and store.is_suppressed(
-                    {"page": page, "door_tag": door.tag or None,
-                     "x0": door.location.x0, "y0": door.location.y0,
-                     "x1": door.location.x1, "y1": door.location.y1}, dead):
+            box = {"page": page, "door_tag": door.tag or None,
+                   "x0": door.location.x0, "y0": door.location.y0,
+                   "x1": door.location.x1, "y1": door.location.y1}
+            if dead and store.is_suppressed(box, dead, positioned):
                 continue
-            if door.tag and (page, door.tag) in hand:
+            if store.placed_by_hand(page, door, hand, positioned):
                 continue
-            key = (door.tag or "", page)
+            key = store.box_key(door.tag or "", page, box, positioned)
             if door.tag and key in seen:
                 continue
             seen.add(key)
@@ -269,12 +276,22 @@ def undo(area_id: str) -> dict[str, Any] | None:
         page_of = {v: k for k, v in sheet_id.items()}
         standing = (db.table("detections").select("*")
                     .eq("document_id", document_id).execute().data)
-        taken_tags = {(page_of.get(d["sheet_id"]), d["door_tag"])
-                      for d in standing if d.get("door_tag")}
         taken_boxes = [(page_of.get(d["sheet_id"]), _box(d)) for d in standing]
         dead = store.tombstones(document_id)
-        hand = {(m["page"], m["door_tag"]) for m in store.manual_detections(document_id)
-                if m.get("door_tag")}
+        manual = [m for m in store.manual_detections(document_id) if m.get("door_tag")]
+        # Whether the set's marks name a kind of door: then a mark is many
+        # boxes on one sheet, and only the place tells them apart.
+        positioned = store.marks_are(
+            document_id, [{**d, "page": page_of.get(d["sheet_id"])} for d in standing]
+            + list(snapshot), db) == "type"
+        if positioned:
+            taken_tags = {(page_of.get(d["sheet_id"]), d["door_tag"], _centre_of(d))
+                          for d in standing if d.get("door_tag")}
+            hand = {(m["page"], m["door_tag"], _centre_of(m)) for m in manual}
+        else:
+            taken_tags = {(page_of.get(d["sheet_id"]), d["door_tag"])
+                          for d in standing if d.get("door_tag")}
+            hand = {(m["page"], m["door_tag"]) for m in manual}
         done_areas = {a["id"] for a in for_document(document_id) if a["status"] == "undone"}
         done_areas.add(area_id)
 
@@ -284,11 +301,12 @@ def undo(area_id: str) -> dict[str, Any] | None:
             if page not in sheet_id:
                 continue
             tag = r.get("door_tag")
-            if tag and ((page, tag) in taken_tags or (page, tag) in hand):
+            mine = (page, tag, _centre_of(r)) if positioned else (page, tag)
+            if tag and (mine in taken_tags or mine in hand):
                 continue
             if not tag and any(p == page and _covers(b, _box(r)) for p, b in taken_boxes):
                 continue
-            if dead and store.is_suppressed({**r, "page": page}, dead):
+            if dead and store.is_suppressed({**r, "page": page}, dead, positioned):
                 continue
             row = {k: v for k, v in r.items() if k != "page"}
             row["sheet_id"] = sheet_id[page]

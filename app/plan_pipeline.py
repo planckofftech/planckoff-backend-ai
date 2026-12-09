@@ -25,6 +25,7 @@ from app.core import (
     wall_tags,
     door_match,
     door_reconcile,
+    mark_convention,
     page_finder,
     plan_index,
     swing_finder,
@@ -119,6 +120,48 @@ class NoDoorScheduleError(RuntimeError):
 #
 # A reader opening a set wants to know which tabs have doors on them. That is
 # `scanned`, it needs no election, and it cannot be wrong.
+def _type_sheets_worth_scanning(plans, sightings,
+                                counted_on: set[int] | None = None):
+    """`_sheets_worth_scanning` for a set whose marks name a kind of door.
+
+    That one asks whether a sheet adds door numbers, and a type set's second
+    building adds none -- it prints the same marks, for other doors -- so
+    American Bolt's paid pass read Building 1 and skipped Building 2. Asked
+    instead the way the free pass counts the doors: a sheet is skipped when it
+    redraws a part of the building a sheet already read holds
+    (`mark_convention.redraws`), on how many times it prints each mark.
+
+    `counted_on` are the sheets the free pass counted its doors on, which is
+    that rule asked of the printings with a door beside them. Given, it is the
+    answer: asked of every printing, stray numbers on American Bolt's Building
+    1 plan made Building 2 look like a redraw of it.
+    """
+    if counted_on:
+        chosen = [s for s in plans if s.page in counted_on]
+        if chosen:
+            picked = {s.page for s in chosen}
+            skipped = [s.number or f"p{s.page}" for s in plans
+                       if s.page not in picked]
+            log.info("plan_scan will read %s and skip %s",
+                     [s.number for s in chosen], skipped or "nothing")
+            return chosen, skipped
+    printed: dict[int, Counter] = {}
+    for sighting in sightings:
+        for c in sighting.candidates:
+            printed.setdefault(c.page, Counter())[sighting.tag] += 1
+    by_page = {s.page: s for s in plans}
+    printed = {p: n for p, n in printed.items() if p in by_page}
+    if not printed:
+        return [], [s.number or f"p{s.page}" for s in plans]
+    repeat_of = mark_convention.redraws(printed, {s.page: s.level for s in plans})
+    chosen = [by_page[p] for p in sorted(printed) if p not in repeat_of]
+    picked = {s.page for s in chosen}
+    skipped = [s.number or f"p{s.page}" for s in plans if s.page not in picked]
+    log.info("plan_scan will read %s and skip %s",
+             [s.number for s in chosen] or "nothing", skipped or "nothing")
+    return chosen, skipped
+
+
 def _sheets_worth_scanning(plans, tags_on: dict[int, set[str]]):
     """The sheets that are each a different part of the building.
 
@@ -332,7 +375,8 @@ def _kind(leaves: int, width_ft: float | None, per_foot: float | None,
 
 
 def _measure_from_tags(doc: PdfDoc, plans, sightings, rows, sizes,
-                       want_shape: str = "") -> list[DetectedDoorOut]:
+                       want_shape: str = "",
+                       by_type: bool = False) -> list[DetectedDoorOut]:
     """Measure each door's swing starting from its printed number. No AI.
 
     The detector exists to find doors nobody numbered. But every door that IS
@@ -363,6 +407,11 @@ def _measure_from_tags(doc: PdfDoc, plans, sightings, rows, sizes,
     rule: measured there, every circled mark that is a real door has its swing
     0.46 to 0.72 leaf-lengths away, while the circled wall tags have no door
     beside them at all.
+
+    `by_type` is for a set whose marks name a kind of door (see
+    app/core/mark_convention.py). Its sightings carry every printing of a
+    mark, each printing is measured as its own door, and the tidy-up is done
+    sheet by sheet -- see `_keep_type_doors` and `_count_type_sheets`.
     """
     widths = [r.door_width for r in rows if r.door_width]
     median_ft = dimensions.median_width_ft(widths)
@@ -513,10 +562,15 @@ def _measure_from_tags(doc: PdfDoc, plans, sightings, rows, sizes,
         # we were given.
         log.info("plan_audit kept %d number(s) drawn in a %s with a door "
                  "beside them", len(out), want_shape)
+    elif by_type:
+        out = _keep_type_doors(out, beside)
     else:
         out = _drop_far_from_doors(out, beside)
         out = _drop_wrong_shape(out)
-    _group_by_door(out)
+    if by_type:
+        _count_type_sheets(out, plans)
+    else:
+        _group_by_door(out)
     counted = [d for d in out if d.primary]
     log.info("plan_audit measured %d drawing(s) of %d door(s), %d with a "
              "fitted swing", len(out), len(counted),
@@ -619,6 +673,91 @@ def _drop_wrong_shape(doors: list[DetectedDoorOut]) -> list[DetectedDoorOut]:
     return kept
 
 
+def _keep_type_doors(doors: list[DetectedDoorOut],
+                     beside: list[bool]) -> list[DetectedDoorOut]:
+    """The printings of a type mark that are doors, decided sheet by sheet.
+
+    The two tests are the ones `_drop_far_from_doors` and `_drop_wrong_shape`
+    make, asked at a different grain. Those ask them per mark across the set,
+    because a door mark names one door: one printing at an opening anywhere
+    proves the rest are copies or room numbers. A type mark names many doors,
+    so that reasoning throws doors away. On American Bolt, mark 7 measured at
+    an opening on Building 1's plan took all four 7s off Building 2's.
+
+    So per sheet and mark: where some printing of the mark on this sheet is at
+    an opening, the ones that are not are dropped; where none is -- a sheet
+    whose scale was never measured -- what it prints stands. Then the shape:
+    on a sheet that draws any mark in the set's door shape, a mark drawn
+    otherwise there is not a door.
+    """
+    near = {(d.location.page, d.tag) for d, at in zip(doors, beside) if at}
+    kept = [d for d, at in zip(doors, beside)
+            if at or (d.location.page, d.tag) not in near]
+    shapes = Counter(d.tag_shape for d in kept if d.tag_shape)
+    if shapes:
+        convention, seen = shapes.most_common(1)[0]
+        if seen >= _MIN_SHAPED_TAGS:
+            shaped = {d.location.page for d in kept if d.tag_shape == convention}
+            kept = [d for d in kept if d.tag_shape == convention
+                    or d.location.page not in shaped]
+    if len(kept) != len(doors):
+        log.info("plan_audit: kept %d of %d printing(s) of the type marks",
+                 len(kept), len(doors))
+    return kept
+
+
+def _count_type_sheets(doors: list[DetectedDoorOut], plans) -> None:
+    """Which sheets a type set's doors are counted on, in place.
+
+    In a set that numbers its doors, the same number on two sheets is the same
+    door, and `_group_by_door` elects one drawing of it. A type mark cannot do
+    that: D6 on the floor plan and D6 on the finish plan may be the same door
+    or two different ones, and the mark does not say which.
+
+    The sheets do. A redraw of part of the building -- a partial plan drawn
+    larger, a finish plan, a life-safety plan -- prints marks the plan already
+    holds, no more of each than it holds; another building or another storey
+    prints marks of its own, or more of them. That is the test
+    `_sheets_worth_scanning` makes for doors, made on how many times each mark
+    is printed:
+
+        A06  Building 1 floor plan   4 x12, 13 x3, 9 x2 ...   counted
+        A14  partial, drawn larger   4 x10, 9 x2               all on A06
+        A19  Building 2 floor plan   2 x8, 7 x4                not on A06
+
+    See `mark_convention.redraws` for the rule. Every drawing on a counted
+    sheet is a door of its own and `primary`; every drawing on a redraw
+    points, through `counted_on`, at the sheet that counts it.
+    """
+    printed: dict[int, Counter] = {}
+    for door in doors:
+        if door.tag:
+            printed.setdefault(door.location.page, Counter())[door.tag] += 1
+    repeat_of = mark_convention.redraws(printed, {s.page: s.level for s in plans})
+
+    sheet_of = {d.location.page: d.location.sheet for d in doors}
+    chains: dict[str, list[str]] = {}
+    for door in sorted(doors, key=lambda d: (d.sheet_scale, d.location.page)):
+        if door.tag:
+            chain = chains.setdefault(door.tag, [])
+            if door.location.sheet not in chain:
+                chain.append(door.location.sheet)
+    for door in doors:
+        if not door.tag:
+            continue
+        page = door.location.page
+        door.also_on = chains[door.tag]
+        door.primary = page not in repeat_of
+        door.counted_on = sheet_of[repeat_of.get(page, page)]
+    log.info("plan_audit: type marks counted on %d sheet(s), %d redraw(s)",
+             len(printed) - len(repeat_of), len(repeat_of))
+
+
+def found_per_mark(doors: list[DetectedDoorOut]) -> dict[str, int]:
+    """How many doors each mark was found as: its counted drawings."""
+    return dict(Counter(d.tag for d in doors if d.tag and d.primary))
+
+
 def _group_by_door(doors: list[DetectedDoorOut]) -> None:
     """One door, one line -- whichever sheet drew it best.
 
@@ -666,7 +805,9 @@ async def _detect(doc: PdfDoc, plans, sightings, rows, sizes,
                   budget_usd: float | None, names: dict[int, str],
                   every_sheet: bool = False, sweep=(),
                   regions: dict[int, list[tuple[float, float, float, float]]] | None = None,
-                  unread: list[UnreadRegion] | None = None
+                  unread: list[UnreadRegion] | None = None,
+                  by_type: bool = False,
+                  counted_on: set[int] | None = None
                   ) -> tuple[list[DetectedDoorOut], ScanCost, list[str]]:
     """Find the doors as shapes, and match each to the schedule door beside it.
 
@@ -723,8 +864,13 @@ async def _detect(doc: PdfDoc, plans, sightings, rows, sizes,
     # because the election got it wrong -- on one set it skipped every plan,
     # because none printed its door numbers as text -- so it does not get a
     # second vote.
-    chosen, skipped = ((list(plans), []) if every_sheet
-                       else _sheets_worth_scanning(plans, tags_on))
+    if every_sheet:
+        chosen, skipped = list(plans), []
+    elif by_type:
+        chosen, skipped = _type_sheets_worth_scanning(plans, sightings,
+                                                      counted_on)
+    else:
+        chosen, skipped = _sheets_worth_scanning(plans, tags_on)
     # Floor plans that are pictures, read whole. Nothing on them can be found
     # by number, so the election above never sees them -- see `audit`.
     have = {s.page for s in chosen}
@@ -860,12 +1006,12 @@ async def _detect(doc: PdfDoc, plans, sightings, rows, sizes,
         tally(report)
         confirmed, unverified = _shapes_on(
             doc, sheet, width, height, radius, door_pt, per_foot, report,
-            sightings, spans, by_tag)
+            sightings, spans, by_tag, by_type)
         few_as_text = len(tags_on.get(sheet.page, set())) < _MIN_MARKS_TO_BOUND
         if few_as_text and not cost.dry_run:
             confirmed, unverified = await _number_doors(
                 doc, sheet.page, width, height, door_pt, confirmed + unverified,
-                by_tag, cost.model, cost, models)
+                by_tag, cost.model, cost, models, by_type)
 
         # The first model named none of this sheet's scheduled doors, or under
         # half of the ones printed on it as text: read it again with the second.
@@ -901,11 +1047,12 @@ async def _detect(doc: PdfDoc, plans, sightings, rows, sizes,
                     models.append(fallback)
                 again, again_unverified = _shapes_on(
                     doc, sheet, width, height, radius, door_pt, per_foot, second,
-                    sightings, spans, by_tag)
+                    sightings, spans, by_tag, by_type)
                 if few_as_text:
                     again, again_unverified = await _number_doors(
                         doc, sheet.page, width, height, door_pt,
-                        again + again_unverified, by_tag, fallback, cost, models)
+                        again + again_unverified, by_tag, fallback, cost, models,
+                        by_type)
                 named_again = sum(1 for d in again if d.tag)
                 log.info("plan_scan page %s: %s named %d scheduled door(s), %s "
                          "named %d", sheet.page, cost.model, named, fallback,
@@ -931,7 +1078,7 @@ async def _detect(doc: PdfDoc, plans, sightings, rows, sizes,
             )
         found.extend(confirmed)
 
-    found = _one_per_door(found)
+    found = _one_per_door(found, by_type)
 
     cost.model = ", ".join(models)
     cost.estimated_usd = round(cost.estimated_usd, 4)
@@ -965,19 +1112,21 @@ async def _survey(doc: PdfDoc, page: int, models: list[str], cost: ScanCost,
 
 async def _number_doors(doc: PdfDoc, page: int, width: float, height: float,
                         door_pt: float, doors: list[DetectedDoorOut],
-                        by_tag: dict, model: str, cost: ScanCost, used: list[str]
+                        by_tag: dict, model: str, cost: ScanCost, used: list[str],
+                        by_type: bool = False
                         ) -> tuple[list[DetectedDoorOut], list[DetectedDoorOut]]:
     """Read the number of each door still without one, a door at a time, and
     split them again into (shown, withheld). See app/ai/door_numbers.py.
 
     The same terms as every other naming: a scheduled number, not already
     given on this sheet, read for one door alone -- two doors read as the same
-    number both stay blank."""
+    number both stay blank. Except where marks name a kind of door
+    (`by_type`): there every mark may be on any number of doors."""
     from app.ai.door_numbers import read_numbers
 
     blank = [d for d in doors if not d.tag]
     taken = {d.tag for d in doors if d.tag}
-    numbers = sorted(t for t in by_tag if t and t not in taken)
+    numbers = sorted(t for t in by_tag if t and (by_type or t not in taken))
     if blank and numbers:
         centres = [((d.location.x0 + d.location.x1) / 2 * width,
                     (d.location.y0 + d.location.y1) / 2 * height) for d in blank]
@@ -989,7 +1138,7 @@ async def _number_doors(doc: PdfDoc, page: int, width: float, height: float,
             used.append(model)
         counts = Counter(t for t in tags if t)
         for door, tag in zip(blank, tags):
-            if tag and counts[tag] == 1:
+            if tag and (by_type or counts[tag] == 1):
                 door.tag = tag
                 door.schedule = by_tag.get(tag, {})
     return _confirmed(doors)
@@ -997,7 +1146,8 @@ async def _number_doors(doc: PdfDoc, page: int, width: float, height: float,
 
 def _shapes_on(doc: PdfDoc, sheet, width: float, height: float,
                radius: float | None, door_pt: float, per_foot: float | None,
-               report, sightings, spans: dict, by_tag: dict
+               report, sightings, spans: dict, by_tag: dict,
+               by_type: bool = False
                ) -> tuple[list[DetectedDoorOut], list[DetectedDoorOut]]:
     """The doors one model's reading of a sheet comes to, measured against the
     drawing and named from the schedule. Returns (shown, withheld)."""
@@ -1113,7 +1263,8 @@ def _shapes_on(doc: PdfDoc, sheet, width: float, height: float,
         on_sheet.append(entry)
         read.append(door.tag)
 
-    _name_doors(on_sheet, read, sightings, sheet.page, width, height, by_tag)
+    _name_doors(on_sheet, read, sightings, sheet.page, width, height, by_tag,
+                by_type)
 
     # A shape with no measured arc AND no schedule number is the model's
     # word and nothing else. Neither the drawing nor the schedule says a
@@ -1133,17 +1284,27 @@ def _shapes_on(doc: PdfDoc, sheet, width: float, height: float,
 
 def _name_doors(doors: list[DetectedDoorOut], read: list[str], sightings,
                 page: int, width: float, height: float,
-                by_tag: dict[str, dict]) -> None:
+                by_tag: dict[str, dict], by_type: bool = False) -> None:
     """Put a schedule number on each shape, in one decision for the sheet.
 
     Modifies the entries in place. See `app/core/door_match.py` for why this
     cannot be done one door at a time.
+
+    `by_type` is for a set whose marks name a kind of door. There a mark is
+    printed beside every door of its kind, so each printing is matched on its
+    own -- keyed by mark, the second D6 on a sheet took the first one's place
+    and only one of them could ever name a door -- and a mark the model reads
+    on two shapes is a mark on two doors, not a reason to name neither.
     """
-    tags = {
-        sighting.tag: door_match.Spot(c.x0, c.y0, c.x1, c.y1)
-        for sighting in sightings
-        for c in sighting.candidates if c.page == page
-    }
+    tags: dict[str, door_match.Spot] = {}
+    marks: dict[str, str] = {}
+    for sighting in sightings:
+        for index, c in enumerate(sighting.candidates):
+            if c.page != page:
+                continue
+            key = f"{sighting.tag}\x00{index}" if by_type else sighting.tag
+            tags[key] = door_match.Spot(c.x0, c.y0, c.x1, c.y1)
+            marks[key] = sighting.tag
     boxes = [
         door_match.Spot(d.location.x0 * width, d.location.y0 * height,
                         d.location.x1 * width, d.location.y1 * height)
@@ -1161,11 +1322,13 @@ def _name_doors(doors: list[DetectedDoorOut], read: list[str], sightings,
         said = [(r or "").strip() for r in read]
         counts = Counter(t for t in said if t)
         for index, tag in enumerate(said):
-            if tag in by_tag and counts[tag] == 1 and index < len(doors):
+            if (tag in by_tag and (by_type or counts[tag] == 1)
+                    and index < len(doors)):
                 doors[index].tag = tag
                 doors[index].schedule = by_tag.get(tag, {})
         return
-    assigned = door_match.assign(boxes, read, tags)
+    assigned = {index: marks[key] for index, key in
+                door_match.assign(boxes, read, tags, marks=marks).items()}
     for index, tag in assigned.items():
         doors[index].tag = tag
         doors[index].schedule = by_tag.get(tag, {})
@@ -1181,8 +1344,8 @@ def _name_doors(doors: list[DetectedDoorOut], read: list[str], sightings,
     said = [(r or "").strip() for r in read]
     counts = Counter(t for t in said if t)
     for index, tag in enumerate(said):
-        if (index in assigned or index >= len(doors) or tag in taken
-                or tag not in by_tag or counts[tag] != 1):
+        if (index in assigned or index >= len(doors) or tag not in by_tag
+                or (not by_type and (tag in taken or counts[tag] != 1))):
             continue
         doors[index].tag = tag
         doors[index].schedule = by_tag.get(tag, {})
@@ -1225,7 +1388,8 @@ def _confirmed(doors: list[DetectedDoorOut]
     return shown, withheld
 
 
-def _one_per_door(doors: list[DetectedDoorOut]) -> list[DetectedDoorOut]:
+def _one_per_door(doors: list[DetectedDoorOut],
+                  by_type: bool = False) -> list[DetectedDoorOut]:
     """Collapse detections that turned out to be the same door.
 
     Runs once over every sheet together, not once per sheet. Per sheet it could
@@ -1238,6 +1402,11 @@ def _one_per_door(doors: list[DetectedDoorOut]) -> list[DetectedDoorOut]:
     can tell "the same door twice" from "a pair of doors side by side" because
     those are the same distance apart. Detections with no number keep the
     distance test, since there is nothing else to go on.
+
+    Not where marks name a kind of door (`by_type`). There a number is not an
+    identity -- two D6s are two doors -- so a numbered detection is the same
+    door as another only where the two lie on top of each other, the test an
+    unnumbered one has always had.
     """
     rank = {"high": 3, "medium": 2, "low": 1, "": 0}
     best: dict[str, DetectedDoorOut] = {}
@@ -1249,7 +1418,12 @@ def _one_per_door(doors: list[DetectedDoorOut]) -> list[DetectedDoorOut]:
     # to come first.
     ordered = sorted(doors, key=lambda d: (not d.tag, d.source != "geometry",
                                            -rank.get(d.confidence, 0)))
+    typed: list[DetectedDoorOut] = []
     for door in ordered:
+        if door.tag and by_type:
+            if not any(_overlaps(door.location, o.location) for o in typed):
+                typed.append(door)
+            continue
         if door.tag:
             best.setdefault(door.tag, door)
             continue
@@ -1260,10 +1434,10 @@ def _one_per_door(doors: list[DetectedDoorOut]) -> list[DetectedDoorOut]:
         # sheet: three of four unnumbered shapes overlapped a numbered door
         # (by 2, 13 and 27 pt), and the fourth stood 37 pt clear of everything.
         if not any(_overlaps(door.location, o.location)
-                   for o in [*best.values(), *loose]):
+                   for o in [*best.values(), *typed, *loose]):
             loose.append(door)
 
-    return [*best.values(), *loose]
+    return [*best.values(), *typed, *loose]
 
 
 def _overlaps(a: DoorLocation, b: DoorLocation) -> bool:
@@ -1491,6 +1665,28 @@ async def audit(source: bytes | str | Path, *, detect: bool = False,
                 plans = sorted(plans + [s for s in titled if s.page not in have
                                         and not _unreadable(doc, s.page)],
                                key=lambda s: s.page)
+            else:
+                # `door_plans` keeps a sheet for the door numbers it adds, and
+                # an overall plan that prints every number leaves its area plans
+                # and enlargements adding none -- AT&T's A2.10 prints all 65, so
+                # A2.11, A2.12 and A5.01 were never searched, and their doors
+                # were neither boxed there nor measured where they are drawn
+                # largest. A type set's second building is the same case: it
+                # prints the same marks again, for other doors.
+                #
+                # A sheet titled as the floor plan that prints the doors is
+                # where they are drawn, whatever it adds. Which drawing of a
+                # door counts is decided once they are all measured
+                # (`_group_by_door`, `_count_type_sheets`). The schedule's own
+                # page too, where it is a titled plan: Zelebrate prints its
+                # schedule beside the second-floor plan, and the table itself
+                # is blanked from the search (`avoid`, below).
+                have = {s.page for s in plans}
+                drawn = [s for s in titled if s.page not in have
+                         and not _unreadable(doc, s.page)
+                         and plan_index.shown_on(doc, [s], tags)]
+                if drawn:
+                    plans = sorted(plans + drawn, key=lambda s: s.page)
 
         # A small project prints its schedule on the floor plan sheet, and the
         # schedule's own column of door numbers is then the easiest thing on
@@ -1499,8 +1695,26 @@ async def audit(source: bytes | str | Path, *, detect: bool = False,
         avoid = _schedule_table(doc, best_page)
 
         numbers = {s.number for s in sheets if s.number}
+
+        # Whether a mark stands for one door or for a kind of door. Every
+        # stage below was written for the first, and treats a mark printed
+        # seven times as one door to be found once. Decided over the whole
+        # set's rows, whatever this pass was narrowed to: it is a fact about
+        # how the set is drawn. See app/core/mark_convention.py.
+        convention = mark_convention.Convention()
+        try:
+            every_mark = {r.door_tag.strip() for r in rows if r.door_tag.strip()}
+            measured = mark_convention.pages_to_measure(
+                doc, [s for s in plan_index.floor_plans(sheets) if s.page not in skip],
+                best_page, every_mark)
+            convention = mark_convention.decide(doc, rows, measured, avoid, numbers)
+        except Exception as exc:  # noqa: BLE001 - the audit stands without it
+            log.warning("plan_audit: mark convention not decided: %s", exc)
+        # A type mark is printed once per door of its kind, so every printing
+        # is a candidate rather than the best one per sheet.
+        by_type = convention.is_type
         sightings = locate(doc, tags, plans, avoid, shape=tag_shape,
-                           sheet_numbers=numbers)
+                           sheet_numbers=numbers, every_printing=by_type)
 
         # Second pass, for the doors the plainly-titled plans did not account
         # for. Sheet titles are not dependable enough to be the only filter --
@@ -1517,7 +1731,8 @@ async def audit(source: bytes | str | Path, *, detect: bool = False,
                          "for %d unplaced doors", len(spare), len(missing))
                 extra = {s.tag: s for s in locate(doc, missing, spare, avoid,
                                                   shape=tag_shape,
-                                                  sheet_numbers=numbers)}
+                                                  sheet_numbers=numbers,
+                                                  every_printing=by_type)}
                 sightings = [extra.get(s.tag, s) if not s.found else s
                              for s in sightings]
                 searched += spare
@@ -1527,7 +1742,10 @@ async def audit(source: bytes | str | Path, *, detect: bool = False,
         # A read of the whole set only: where a person named the sheets or the
         # tag shape, their word stands. See app/core/tag_evidence.py.
         left_for_person = 0
-        if get_settings().room_tag_judge and not pages and not tag_shape:
+        # Nor in a type set: it settles which one printing is the door, and
+        # there every printing at an opening is one.
+        if (get_settings().room_tag_judge and not pages and not tag_shape
+                and not by_type):
             try:
                 sightings, left_for_person = tag_evidence.apply(
                     doc, sightings, tags, plans, avoid, numbers,
@@ -1545,6 +1763,14 @@ async def audit(source: bytes | str | Path, *, detect: bool = False,
             result.warnings.append(
                 f"{left_for_person} door(s) could not be placed with confidence "
                 "on a plan sheet and need placing by hand.")
+        if convention.is_type:
+            stated = (f" The schedule counts {sum(convention.per_mark.values())} "
+                      f"doors under {len(convention.per_mark)} marks."
+                      if convention.per_mark else "")
+            result.warnings.append(
+                "This set marks its doors by type: the same mark is printed "
+                "beside every door of that kind, so one mark can be several "
+                "doors." + stated)
 
         # Page sizes are needed to express positions as fractions of the page,
         # which is what the preview draws with.
@@ -1579,20 +1805,33 @@ async def audit(source: bytes | str | Path, *, detect: bool = False,
         if detect:
             ceiling = (budget_usd if budget_usd is not None
                        else get_settings().detect_budget_usd)
+            # Measured first, for nothing: in a type set it is what says
+            # which sheets count their doors, and so which are worth paying
+            # to read -- see `_type_sheets_worth_scanning`.
+            measured = _measure_from_tags(doc, plans, sightings, rows, sizes,
+                                          tag_shape, by_type)
             detected, scan_cost, scan_warnings = await _detect(
                 doc, plans, sightings, rows, sizes, ceiling,
                 {s.page: s.number or f"p{s.page}" for s in sheets},
                 every_sheet=bool(pages), sweep=sweep,
-                regions=regions, unread=unread)
+                regions=regions, unread=unread, by_type=by_type,
+                counted_on={d.location.page for d in measured if d.primary}
+                if by_type else None)
             # The paid pass adds to the free one; it does not replace it. Each
             # door the vision pass did not find as a shape keeps the box the
             # free pass measured from its tag. Without this, Read again on
             # Victoria stored 3 boxes where the free pass had placed all 40,
             # and every door the model missed lost its place on the plan.
             found_by_shape = {d.tag for d in detected if d.tag}
-            detected += [d for d in _measure_from_tags(doc, plans, sightings, rows,
-                                                       sizes, tag_shape)
-                         if d.tag and d.tag not in found_by_shape]
+            if by_type:
+                # A mark is many doors, so the one the model found does not
+                # stand for the rest: each measured door the model did not
+                # draw a box over is added.
+                detected += [d for d in measured if d.tag and not any(
+                    _overlaps(d.location, o.location) for o in detected)]
+            else:
+                detected += [d for d in measured
+                             if d.tag and d.tag not in found_by_shape]
             plans = sorted(plans + sweep, key=lambda s: s.page)
             if doors:
                 # The model reads the whole sheet; only the doors asked about
@@ -1623,10 +1862,25 @@ async def audit(source: bytes | str | Path, *, detect: bool = False,
             # nowhere but a code sheet is reported as not found on any floor
             # plan, which is what it is.
             detected = _measure_from_tags(doc, plans, sightings, rows, sizes,
-                                          tag_shape)
+                                          tag_shape, by_type)
 
         if skip:
             detected = [d for d in detected if d.location.page not in skip]
+        if by_type:
+            # Counted once more over everything kept: the model's boxes and
+            # the measured ones together, less any sheet left out above.
+            _count_type_sheets(detected, plans)
+            found = found_per_mark(detected)
+            off = sorted((m for m in convention.per_mark
+                          if found.get(m, 0) != convention.per_mark[m]),
+                         key=lambda m: (len(m), m))
+            if off:
+                result.warnings.append(
+                    f"{len(off)} mark(s) were found on the plans a different "
+                    "number of times than the schedule counts them: "
+                    + ", ".join(f"{m} ({found.get(m, 0)} of "
+                                f"{convention.per_mark[m]})" for m in off)
+                    + ". Check those doors on the plans.")
 
         # Which sheet leads for each storey. Worked out from where the door
         # numbers actually landed, so it reflects the drawings rather than the
@@ -1674,6 +1928,10 @@ async def audit(source: bytes | str | Path, *, detect: bool = False,
         ],
         pages=every_page,
         door_count=len(tags),
+        marks_are=convention.kind,
+        doors_per_mark=convention.per_mark,
+        doors_found_per_mark=(found_per_mark(detected) if convention.is_type
+                              else {}),
         located=[_out(s, sizes) for s in result.found],
         not_on_plans=[_out(s, sizes) for s in result.missing_from_plans],
         unscheduled=[

@@ -17,8 +17,10 @@ removed and a removal is refused (`available`).
 from __future__ import annotations
 
 import logging
+from collections import Counter
 from typing import Any
 
+from app.core import mark_convention
 from app.db import store
 from app.db.client import NoDatabase, client
 from app.schemas import PlanAudit
@@ -111,6 +113,25 @@ def _promotions(mine: list[dict], hand: list[dict], others: list[dict],
     return out
 
 
+def _type_promotions(others: list[dict], sheets: list[dict]) -> list[dict]:
+    """In a set whose marks name a kind of door: the boxes left on sheets
+    that now count their doors. A redraw counted nothing while the sheet it
+    redraws stood; with that sheet gone, the same rule a read applies
+    (`mark_convention.redraws`), asked of the boxes that are left, says which
+    sheets count now -- and every box on them that was not counted is."""
+    page_of = {s["id"]: s["page"] for s in sheets}
+    printed: dict[int, Counter] = {}
+    for d in others:
+        if d.get("door_tag") and d["sheet_id"] in page_of:
+            printed.setdefault(page_of[d["sheet_id"]], Counter())[d["door_tag"]] += 1
+    repeat_of = mark_convention.redraws(
+        printed, {s["page"]: s.get("level") or "" for s in sheets})
+    return [{"id": d["id"], "door_tag": d["door_tag"]} for d in others
+            if d.get("door_tag") and not d.get("is_primary")
+            and d["sheet_id"] in page_of
+            and page_of[d["sheet_id"]] not in repeat_of]
+
+
 def remove(document_id: str, page: int, *, created_by: str | None) -> dict[str, Any]:
     """Take a page's boxes off and keep them, so the page can be put back.
     Removing a page already removed changes nothing."""
@@ -134,7 +155,13 @@ def remove(document_id: str, page: int, *, created_by: str | None) -> dict[str, 
               .execute().data or [])
     hand = [m for m in placed if m.get("page") == page]
     hand_else = [m for m in placed if m.get("page") != page]
-    promoted = _promotions(mine, hand, others, hand_else, sheets)
+    if store.marks_are(document_id, every, db) == "type":
+        # Only when the page counted doors: removing a redraw changes no count.
+        promoted = (_type_promotions(others, sheets)
+                    if any(d.get("is_primary") and d.get("door_tag") for d in mine)
+                    else [])
+    else:
+        promoted = _promotions(mine, hand, others, hand_else, sheets)
 
     # Kept first: nothing comes off unless it can be put back.
     db.table(TABLE).insert({
@@ -163,7 +190,7 @@ def remove(document_id: str, page: int, *, created_by: str | None) -> dict[str, 
              len(mine), len(hand), len(promoted))
     return {**answer, "boxes_removed": len(mine), "hand_placed_removed": len(hand),
             "doors_unplaced": sorted(gone - still),
-            "counted_elsewhere": sorted(p["door_tag"] for p in promoted)}
+            "counted_elsewhere": sorted({p["door_tag"] for p in promoted})}
 
 
 # --------------------------------------------------------------------------- #
@@ -238,6 +265,7 @@ def _put_back(db, document_id: str, kept: dict) -> dict[str, Any]:
     if sheet is not None and boxes:
         standing = (db.table("detections").select("*").eq("document_id", document_id)
                     .execute().data or [])
+        by_type = store.marks_are(document_id, standing + boxes, db) == "type"
         here = [d for d in standing if d["sheet_id"] == sheet["id"]]
         here_tags = {d["door_tag"] for d in here if d.get("door_tag")}
         placed_else = {m["door_tag"] for m in
@@ -245,16 +273,27 @@ def _put_back(db, document_id: str, kept: dict) -> dict[str, Any]:
                         .eq("document_id", document_id).execute().data or [])
                        if m.get("door_tag") and m.get("page") != page}
         promoted = {p["id"] for p in kept.get("promoted") or []}
+        if by_type:
+            # A mark is many doors: what the removal promoted is uncounted
+            # again, and each box put back keeps the count it had. Only those
+            # still counted -- a read since has decided afresh.
+            demote = [s["id"] for s in standing
+                      if s["id"] in promoted and s.get("is_primary")]
         for d in boxes:
             tag = d.get("door_tag")
-            # Something newer already stands there: it wins.
-            if tag and tag in here_tags:
+            # Something newer already stands there: it wins. In a type set,
+            # the same mark in the same place; elsewhere it is another door.
+            if tag and by_type:
+                if any(h.get("door_tag") == tag and _covers(_box(h), _box(d))
+                       for h in here):
+                    continue
+            elif tag and tag in here_tags:
                 continue
             if not tag and any(_covers(_box(h), _box(d)) for h in here):
                 continue
             row = {k: v for k, v in d.items() if k not in _IDENTITY and k != "page"}
             row["sheet_id"] = sheet["id"]
-            if tag and row.get("is_primary"):
+            if tag and row.get("is_primary") and not by_type:
                 theirs = [s["id"] for s in standing if s.get("door_tag") == tag
                           and s.get("is_primary") and s["sheet_id"] != sheet["id"]]
                 if tag in placed_else or (theirs and not set(theirs) <= promoted):

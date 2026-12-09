@@ -22,6 +22,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import math
+from collections import Counter
 from typing import Any
 
 from app.config import get_settings
@@ -508,6 +509,36 @@ def _upsert_document(org_id: str, project_id: str, *, sha256: str,
     return db.table("documents").insert(row).execute().data[0]["id"]
 
 
+def _record_marks(db, document_id: str, audit: PlanAudit) -> None:
+    """Whether the set's marks name a kind of door, for the edits that come
+    after the read. Never raises: before db/043 there is nowhere to put it,
+    and `marks_are` then tells from the stored boxes."""
+    try:
+        db.table("documents").update({
+            "marks_are": audit.marks_are,
+            "doors_per_mark": audit.doors_per_mark,
+        }).eq("id", document_id).execute()
+    except Exception as exc:  # noqa: BLE001 - see the docstring
+        log.info("db: mark convention not stored (has db/043 been run?): %s", exc)
+
+
+def marks_are(document_id: str, boxes: list[dict] | None = None,
+              db=None) -> str:
+    """'type' where this set's marks name a kind of door, as its last plan
+    read decided. Before db/043, or for a set no read since has decided, the
+    stored boxes say: only such a set holds one mark twice on one sheet."""
+    try:
+        got = ((db or client()).table("documents").select("marks_are")
+               .eq("id", document_id).execute().data)
+        if got and got[0].get("marks_are"):
+            return got[0]["marks_are"]
+    except Exception as exc:  # noqa: BLE001 - see the docstring
+        log.info("db: mark convention not read (has db/043 been run?): %s", exc)
+    seen = Counter((b.get("sheet_id") or b.get("page"), b.get("door_tag"))
+                   for b in boxes or [] if b.get("door_tag"))
+    return "type" if any(n > 1 for n in seen.values()) else ""
+
+
 def label_building(document_id: str, building: str) -> bool:
     """Record the building a set was read as being for. True if stored.
 
@@ -981,7 +1012,15 @@ def _centre(box: dict) -> tuple[float, float]:
     return ((box["x0"] + box["x1"]) / 2, (box["y0"] + box["y1"]) / 2)
 
 
-def is_suppressed(det: dict, tombstones: list[dict]) -> bool:
+def _same_box(a: dict, b: dict) -> bool:
+    """Are these two boxes, on one page, the same box?"""
+    ca, cb = _centre(a), _centre(b)
+    width = max(a["x1"] - a["x0"], b["x1"] - b["x0"], 1e-6)
+    return math.hypot(ca[0] - cb[0], ca[1] - cb[1]) <= width * _SAME_BOX
+
+
+def is_suppressed(det: dict, tombstones: list[dict],
+                  by_position: bool = False) -> bool:
     """Has a person already removed this box?
 
     By number where there is one: a tagged door that comes back on the same
@@ -989,21 +1028,52 @@ def is_suppressed(det: dict, tombstones: list[dict]) -> bool:
     where there is not -- an untagged box has no other handle, and untagged is
     most of what gets deleted, because a circle fitted to a structural column
     has no number by definition.
+
+    `by_position` is for a set whose marks name a kind of door. There D6 on a
+    sheet is seven doors, and removing one of them is not removing the other
+    six: the number has to match and so does the place.
     """
     for dead in tombstones:
         if dead["page"] != det.get("page"):
             continue
         if dead.get("door_tag") and det.get("door_tag"):
-            if dead["door_tag"] == det["door_tag"]:
+            if dead["door_tag"] == det["door_tag"] and (
+                    not by_position or _same_box(dead, det)):
                 return True
             continue
         if dead.get("door_tag") or det.get("door_tag"):
             continue
-        dx, dy = _centre(dead), _centre(det)
-        width = max(dead["x1"] - dead["x0"], det["x1"] - det["x0"], 1e-6)
-        if math.hypot(dx[0] - dy[0], dx[1] - dy[1]) <= width * _SAME_BOX:
+        if _same_box(dead, det):
             return True
     return False
+
+
+def by_position(audit: PlanAudit) -> bool:
+    """Does this read's set need its boxes told apart by place, not number?
+    Where its marks name a kind of door: one mark, many boxes on one sheet."""
+    return audit.marks_are == "type"
+
+
+def box_key(tag: str, sheet: Any, box: dict, positioned: bool) -> tuple:
+    """What makes a stored box one box. The number and the sheet, and in a set
+    whose marks name a kind of door the place as well -- see `by_position`."""
+    if not positioned:
+        return (tag, sheet)
+    cx, cy = _centre(box)
+    return (tag, sheet, round(cx, 3), round(cy, 3))
+
+
+def placed_by_hand(page: int, door, hand: list[dict],
+                   positioned: bool) -> bool:
+    """Has a person placed this door by hand on this page? Then nothing the
+    system finds is written beside it. By number, or in a type set by number
+    and place: a hand-placed D6 is one of the D6s, not all of them."""
+    if not door.tag:
+        return False
+    here = {"x0": door.location.x0, "y0": door.location.y0,
+            "x1": door.location.x1, "y1": door.location.y1}
+    return any(m.get("page") == page and m.get("door_tag") == door.tag
+               and (not positioned or _same_box(m, here)) for m in hand)
 
 
 def tombstones(document_id: str) -> list[dict[str, Any]]:
@@ -1163,13 +1233,14 @@ def save_audit(document_id: str, audit: PlanAudit) -> bool:
         # deterministic, so without this the same wrong box is written back on
         # every audit and removed again by hand on every audit.
         dead = tombstones(document_id)
+        positioned = by_position(audit)
         rows, seen, suppressed = [], set(), 0
         for door in audit.detected:
             page = door.location.page
-            if dead and is_suppressed(
-                    {"page": page, "door_tag": door.tag or None,
-                     "x0": door.location.x0, "y0": door.location.y0,
-                     "x1": door.location.x1, "y1": door.location.y1}, dead):
+            box = {"page": page, "door_tag": door.tag or None,
+                   "x0": door.location.x0, "y0": door.location.y0,
+                   "x1": door.location.x1, "y1": door.location.y1}
+            if dead and is_suppressed(box, dead, positioned):
                 suppressed += 1
                 continue
             if page not in sheet_id:
@@ -1177,7 +1248,7 @@ def save_audit(document_id: str, audit: PlanAudit) -> bool:
                 # Nothing to hang it on, and inventing a sheet row would put a
                 # door on a drawing we never said was one.
                 continue
-            key = (door.tag or "", sheet_id[page])
+            key = box_key(door.tag or "", sheet_id[page], box, positioned)
             if key in seen:
                 continue
             seen.add(key)
@@ -1186,6 +1257,7 @@ def save_audit(document_id: str, audit: PlanAudit) -> bool:
         _insert("detections", rows)
         _record_walls(db, document_id, audit.detected)
         _record_pages(db, document_id, audit.pages)
+        _record_marks(db, document_id, audit)
 
         if suppressed:
             log.info("db: %d detection(s) left out -- removed by hand earlier",
@@ -1391,31 +1463,33 @@ def save_reprocess(document_id: str, audit: PlanAudit, *,
                 "id", replaced[start:start + _BATCH]).execute()
 
         dead = tombstones(document_id)
-        hand = {(m["page"], m["door_tag"]) for m in manual_detections(document_id)
-                if m.get("door_tag")}
+        hand = [m for m in manual_detections(document_id) if m.get("door_tag")]
+        positioned = by_position(audit)
         rows, seen, kept, suppressed = [], set(), set(), 0
         for door in audit.detected:
             page = door.location.page
-            if dead and is_suppressed(
-                    {"page": page, "door_tag": door.tag or None,
-                     "x0": door.location.x0, "y0": door.location.y0,
-                     "x1": door.location.x1, "y1": door.location.y1}, dead):
+            box = {"page": page, "door_tag": door.tag or None,
+                   "x0": door.location.x0, "y0": door.location.y0,
+                   "x1": door.location.x1, "y1": door.location.y1}
+            if dead and is_suppressed(box, dead, positioned):
                 suppressed += 1
                 continue
-            if door.tag and (page, door.tag) in hand:
+            if placed_by_hand(page, door, hand, positioned):
                 kept.add(door.tag)
                 continue
             if page not in sheet_id:
                 continue
-            key = (door.tag or "", sheet_id[page])
+            key = box_key(door.tag or "", sheet_id[page], box, positioned)
             if key in seen:
                 continue
             seen.add(key)
             rows.append(_detection_row(org_id, document_id, sheet_id[page], door))
 
         # A door now primary on the sheet it was redone on is no longer primary
-        # on the sheet it was left on, or it is counted twice.
-        primary = {r["door_tag"] for r in rows if r["is_primary"] and r["door_tag"]}
+        # on the sheet it was left on, or it is counted twice. Not in a type
+        # set, where a mark primary here and there is two doors.
+        primary = ({r["door_tag"] for r in rows if r["is_primary"] and r["door_tag"]}
+                   if not positioned else set())
         gone = set(replaced)
         demote = [d["id"] for d in current if d["id"] not in gone
                   and d.get("is_primary") and d.get("door_tag") in primary]
@@ -1429,6 +1503,7 @@ def save_reprocess(document_id: str, audit: PlanAudit, *,
         _record_walls(db, document_id,
                       [d for d in audit.detected if d.tag in written])
         _record_pages(db, document_id, audit.pages)
+        _record_marks(db, document_id, audit)
         # What was read again is no longer unread; what this pass could not
         # read is. A whole sheet read again clears that sheet's list.
         if regions:
