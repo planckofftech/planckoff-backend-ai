@@ -299,6 +299,68 @@ def _is_horizontal(direction: tuple[float, float], matrix: "fitz.Matrix") -> boo
 # whose text does is one of these -- see `_glyph_code_shifts`.
 _CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
 _READABLE = set(string.ascii_letters + string.digits + " .,-/'\"#&():;%+*=")
+
+# AutoCAD's SHX fonts are drawn as pen strokes, so a drawing exported with them
+# has no text layer where that lettering is: SynergenX's floor plan prints 225
+# pieces of lettering that way and 48 as text, its door numbers among the 225.
+# Acrobat keeps each piece as a Square annotation it labels "AutoCAD SHX Text",
+# the words in its contents and its box over the strokes.
+_SHX = "SHX"
+# AutoCAD's control codes inside that lettering: %%U and %%O switch an
+# underline or overline on, the rest are symbols.
+_CAD_CODES = {"%%U": "", "%%O": "", "%%D": "°", "%%P": "±", "%%C": "⌀"}
+_CAD_CODE = re.compile(r"%%[UODPC]", re.IGNORECASE)
+# How wide one character of SHX lettering is against its height, at the
+# narrowest. A box much wider than its words allow was drawn round more than
+# the line -- Acrobat boxes SynergenX's "FLOOR PLAN" title 310 by 303 points --
+# and its height says nothing about the size the words are set in.
+_SHX_CHAR_WIDTH = 0.6
+# Lines of wrapped lettering stand this many sizes apart.
+_SHX_LINE = 1.5
+
+
+def _shx_items(page, matrix, have: list[TextItem]) -> list[TextItem]:
+    """The SHX lettering on a page as text items, where the text layer does not
+    already carry it. See `_SHX`."""
+    try:
+        annots = list(page.annots() or [])
+    except Exception:  # noqa: BLE001 - a page whose annotations cannot be read has none
+        return []
+    out: list[TextItem] = []
+    for annot in annots:
+        info = annot.info or {}
+        if _SHX not in (info.get("title") or "") + (info.get("subject") or ""):
+            continue
+        text = " ".join(_CAD_CODE.sub(lambda m: _CAD_CODES[m.group(0).upper()],
+                                      info.get("content") or "").split())
+        if not text:
+            continue
+        rect = annot.rect * matrix
+        x0, x1 = sorted((rect.x0, rect.x1))
+        y0, y1 = sorted((rect.y0, rect.y1))
+        # On end only where the box is taller than its characters would stand
+        # side by side: a narrow 111 boxed 12 wide and 13 tall reads across.
+        horizontal = (y1 - y0) <= (x1 - x0) * max(1.0, _SHX_CHAR_WIDTH * len(text))
+        across, along = (y1 - y0, x1 - x0) if horizontal else (x1 - x0, y1 - y0)
+        # The box's height is the size, unless the box is far taller than one
+        # line of its words could be: a narrow number such as 111 is not set
+        # smaller than 115 for being narrow. A box that tall holds wrapped
+        # lines -- Hayden's door list boxes a 200-character description 303
+        # by 52 points -- and the size is what fills that area with that many
+        # characters, a line apart.
+        most = along / (_SHX_CHAR_WIDTH * len(text))
+        size = across
+        if across > 2 * most:
+            size = min(across, (across * along
+                                / (_SHX_LINE * _SHX_CHAR_WIDTH * len(text))) ** 0.5)
+        cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+        # Where the export also wrote the words as text, the text stands.
+        if any(i.text == text and i.x0 <= cx <= i.x1 and i.y0 <= cy <= i.y1
+               for i in have):
+            continue
+        out.append(TextItem(x0, y0, x1, y1, text, round(size, 2), horizontal,
+                            _SHX))
+    return out
 _MIN_READABLE = 0.9
 
 
@@ -468,6 +530,7 @@ class PdfDoc:
                                  span.get("size", 0.0), horizontal,
                                  span.get("font", ""), span.get("color", -1))
                     )
+        items.extend(_shx_items(page, matrix, items))
         if len(self._text_cache) >= _TEXT_CACHE_PAGES:
             self._text_cache.pop(next(iter(self._text_cache)))
         self._text_cache[page_index] = items
