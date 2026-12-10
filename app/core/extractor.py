@@ -329,7 +329,10 @@ def extract_page(doc: PdfDoc, candidate: PageCandidate,
         columns[tag_col] if tag_col is not None and tag_col < len(columns) else [])
     for cells in raw_rows:
         if _is_band(cells):
-            band = next(c.strip() for c in cells if c.strip())
+            # Without the separators at its edges: one sheet prints its storey
+            # as "Level" and ": 2 MAIN LEVEL", and the second half alone was
+            # every door's level.
+            band = next(c.strip() for c in cells if c.strip()).strip(" :;,-–—")
             continue
         if _is_noise(cells, tag_col):
             continue

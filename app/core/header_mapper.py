@@ -79,7 +79,10 @@ HEADER_ALIASES: list[tuple[str, list[str]]] = [
                      "FRR", "FIRE RESISTANCE RATING",
                      # The fire label, by the lab that issues it in Canada
                      # and the US.
-                     "ULC LABEL", "UL LABEL"]),
+                     "ULC LABEL", "UL LABEL",
+                     # Fire-protection rating: what Canada's code calls a
+                     # door's rating, as FRR is the wall's.
+                     "FPR", "FIRE PROTECTION RATING"]),
     ("hw_set", ["HW", "HDW", "HDWE", "HW SET", "HARDWARE", "HARDWARE SET",
                 "HARDWARE GROUP", "HDW SET", "HDWE SET", "HW GROUP",
                 "HDWR", "HDWR SET", "HDWR GROUP"]),
@@ -426,9 +429,29 @@ def infer_tag_column(mapped: list[str | None], columns: list[list[str]],
 # Fields every door has: a door schedule states each door's width and height.
 # The word that names each, wherever it stands in a stacked heading.
 _EVERY_DOOR = {"door_width": "WIDTH", "door_height": "HEIGHT"}
-# Fields that name something -- a hardware set, a door type. A checkmark names
-# nothing.
-_IDENTIFIERS = ("hw_set", "door_type")
+# Fields that name something -- a hardware set, a door type, a room. A
+# checkmark names nothing: one sheet's ROOM SIGN column, ticked where a door
+# gets a sign, was taken for the room by its first word and gave eleven doors
+# the room "✔".
+_IDENTIFIERS = ("hw_set", "door_type", "from_space", "to_space")
+# A heading that speaks of a room or space, and one that gives its number.
+_ROOM_WORD = re.compile(r"\b(?:ROOM|SPACE)\b")
+# A cell that names something: a word of at least this many letters.
+_A_NAME = re.compile(r"[A-Z]{3}", re.I)
+
+
+def _names_rooms(header: str, values: list[str], rows: int) -> bool:
+    """Does this column hold the names of rooms?
+
+    Headed with ROOM or SPACE -- not the room's number, see _NUMBERED -- and
+    filled, for most doors, with a name.
+    """
+    text = normalize(header)
+    if not _ROOM_WORD.search(text) or _NUMBERED.search(text):
+        return False
+    if not values or len(values) * 2 < rows:
+        return False
+    return sum(1 for v in values if _A_NAME.search(v)) * 2 > len(values)
 # Two sizes in one cell, width first: 965W x 2135H, 3'-0" x 7'-0".
 _SIZE_PAIR = re.compile(r"^\s*(\d[^xX×]*?)\s*[xX×]\s*(\d.*?)\s*$")
 
@@ -471,6 +494,20 @@ def settle_with_values(mapped: list[str | None], headers: list[str],
             values = filled(i)
             if values and all(len(v) <= 1 and not v.isalnum() for v in values):
                 out[i] = None
+
+    # The rooms a door joins, where no heading rule gave them to a column.
+    # ASSOCIATED ROOM and CONNECTED ROOM name the two sides of each door, but
+    # only end in ROOM, and a word that far into a heading is not trusted on
+    # its own -- so the rooms sat in extra while the ticks of ROOM SIGN stood
+    # in for them. A column headed for rooms and filled with names is the
+    # door's room; the next one beside it, the room on its other side.
+    if "from_space" not in out:
+        width = min(len(headers), len(out))
+        rooms = [i for i in range(width)
+                 if out[i] is None and _names_rooms(headers[i], filled(i), rows)]
+        for i, field in zip(rooms, ("from_space", "to_space")):
+            if field not in out:
+                out[i] = field
 
     for field, word in _EVERY_DOOR.items():
         current = out.index(field) if field in out else None
