@@ -55,6 +55,7 @@ _STACK_X = 22.0
 _STACK_Y = 26.0
 # Why a candidate lost points for being a room's number.
 _ROOM = "sits under a room name"
+_REFERENCE = "sits above a sheet reference"
 # Learning a page's door-tag mark: how many sure tags to read, and how many
 # must agree before it counts.
 _SHAPE_SAMPLES, _MIN_SHAPE_SAMPLES = 12, 3
@@ -268,7 +269,8 @@ def _mark_of(doc: PdfDoc, c: Candidate) -> str:
 def locate(doc: PdfDoc, tags: set[str], sheets: list[PlanSheet],
            avoid: dict[int, list[tuple[float, float, float, float]]] | None = None,
            size_filter: bool = True, shape: str = "",
-           sheet_numbers: set[str] | None = None) -> list[DoorSighting]:
+           sheet_numbers: set[str] | None = None,
+           every_printing: bool = False) -> list[DoorSighting]:
     """Place every tag on the given sheets. Text only -- no rendering, no AI.
 
     `avoid` lists rectangles per page that must not be searched, in page points.
@@ -308,6 +310,12 @@ def locate(doc: PdfDoc, tags: set[str], sheets: list[PlanSheet],
     survived to be tested was already the wrong one, and testing it merely
     threw the door away. Judged here, the circle is never in competition with
     the room number in the first place.
+
+    `every_printing` is for a set that marks its doors by type, where D6
+    printed seven times on one sheet is seven doors rather than one door and
+    six distractions. There every printing comes back as a candidate, less the
+    ones that read as a room number or a sheet reference; which of them have a
+    door beside them is measured downstream, as for any other set.
     """
     per_tag: dict[str, list[Candidate]] = defaultdict(list)
     # Per page, the size its door tags are set in -- learned whether or not
@@ -360,7 +368,7 @@ def locate(doc: PdfDoc, tags: set[str], sheets: list[PlanSheet],
                 candidate.reasons.append(_ROOM)
             if _in_a_reference_bubble(item, items, sheet_numbers):
                 candidate.score -= 4
-                candidate.reasons.append("sits above a sheet reference")
+                candidate.reasons.append(_REFERENCE)
             bonus, why = _company(item, items, tags)
             candidate.score += bonus
             candidate.reasons.extend(why)
@@ -409,14 +417,23 @@ def locate(doc: PdfDoc, tags: set[str], sheets: list[PlanSheet],
                     contested = True
                 else:
                     ranked = [winner] + [c for c in ranked if c is not winner]
-            picked.append(ranked[0])
+            if every_printing:
+                # Each printing on the page may be its own door. A printing that
+                # reads as a room number or a reference is still dropped, unless
+                # that would leave the page with none.
+                clean = [c for c in ranked if _ROOM not in c.reasons
+                         and _REFERENCE not in c.reasons]
+                picked.extend(clean or ranked[:1])
+            else:
+                picked.append(ranked[0])
 
         # A tie between sheets goes to the one that is not a room number. On
         # one set the room 117, alone on its sheet, scored level with door 117
         # on the next sheet, and won by coming first.
         picked.sort(key=lambda c: (-c.score, _ROOM in c.reasons))
         best = picked[0]
-        if contested:
+        if contested and not every_printing:
+            # Not where every printing is kept: there is no one to choose.
             confidence = "ambiguous"
         elif any(len(v) > 1 for v in by_sheet.values()):
             confidence = "resolved"

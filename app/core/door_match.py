@@ -91,7 +91,8 @@ def gap_pt(box: Spot, tag: Spot) -> float:
 
 
 def assign(doors: list[Spot], read: list[str], tags: dict[str, Spot],
-           *, window_pt: float = TAG_WINDOW_PT) -> dict[int, str]:
+           *, window_pt: float = TAG_WINDOW_PT,
+           marks: dict[str, str] | None = None) -> dict[int, str]:
     """Which schedule door each shape is. One tag per door, one door per tag.
 
     `doors` are the final boxes -- measured off the drawing where there was an
@@ -115,12 +116,19 @@ def assign(doors: list[Spot], read: list[str], tags: dict[str, Spot],
     sheet. Requiring agreement makes that box unnumbered instead, which is
     honest: an estimator can check a blank, but a confident wrong number looks
     exactly like a right one.
+
+    `marks` is for a set whose marks name a kind of door, where D6 is printed
+    beside seven doors. There each printing is its own entry in `tags`, under
+    a key of the caller's, and `marks` says which mark each key prints -- so
+    the model reading "D6" still settles a tie between two D6 printings and
+    another mark. The result is keyed as `tags` is.
     """
     # What the model read is folded in as a small discount on distance, so it
     # can settle a tie and nothing more -- see READ_BONUS_PT.
     def cost(index: int, door: Spot, tag: str, spot: Spot) -> float:
         said = (read[index] if index < len(read) else "").strip()
-        return gap_pt(door, spot) - (READ_BONUS_PT if tag == said else 0.0)
+        printed = (marks or {}).get(tag, tag)
+        return gap_pt(door, spot) - (READ_BONUS_PT if printed == said else 0.0)
 
     near: dict[int, tuple[float, str]] = {}
     for index, door in enumerate(doors):

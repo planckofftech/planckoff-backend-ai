@@ -339,7 +339,10 @@ class DetectedDoorOut(BaseModel):
         "draws the same door several times -- overall plan, partial plan, "
         "enlargement -- and one door must produce one line on a takeoff. The "
         "others are kept so the viewer can still draw the door on the sheet "
-        "you are looking at, but they are not counted.",
+        "you are looking at, but they are not counted. In a set whose marks "
+        "name a kind of door (`PlanAudit.marks_are` is 'type') one mark is "
+        "many doors, so several boxes of the same mark can each be primary: "
+        "every one on a sheet the doors are counted on.",
     )
     also_on: list[str] = Field(
         default_factory=list,
@@ -428,6 +431,27 @@ class PlanAudit(BaseModel):
     floor_plans: list[SheetRef] = Field(default_factory=list)
     pages: list[PageRef] = Field(default_factory=list)
     door_count: int = 0
+    marks_are: str = Field(
+        "",
+        description="What a mark on the plans stands for in this set: 'door' "
+        "where every opening has its own number, 'type' where one mark names a "
+        "kind of door and is printed beside every door of that kind, so the "
+        "same mark seen seven times is seven doors. Empty where the set did "
+        "not show which; such a set is read as 'door', as before.",
+    )
+    doors_per_mark: dict[str, int] = Field(
+        default_factory=dict,
+        description="How many doors each mark stands for, where the schedule "
+        "prints it (a COUNT or QTY column). Only for a 'type' set; empty "
+        "otherwise.",
+    )
+    doors_found_per_mark: dict[str, int] = Field(
+        default_factory=dict,
+        description="How many doors each mark was found as on the plans: the "
+        "boxes of that mark that are `primary`. A mark's repeats on a redraw "
+        "of the same part of the building are not counted. Only for a 'type' "
+        "set; empty otherwise.",
+    )
     located: list[DoorSightingOut] = Field(default_factory=list)
     not_on_plans: list[DoorSightingOut] = Field(default_factory=list)
     unscheduled: list[UnscheduledDoorOut] = Field(default_factory=list)

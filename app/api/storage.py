@@ -1154,7 +1154,12 @@ def _name_the_counted_sheet(detections: list[dict],
         if row.get("is_primary"):
             counted[row.get("door_tag") or ""] = number.get(row.get("sheet_id"), "")
     for row in detections:
-        row["counted_on"] = counted.get(row.get("door_tag") or "", "")
+        # A primary is counted where it is drawn. In a type set several boxes
+        # of one mark are primary, on different sheets, and each is its own
+        # door rather than a repeat of whichever was read last.
+        row["counted_on"] = (number.get(row.get("sheet_id"), "")
+                             if row.get("is_primary")
+                             else counted.get(row.get("door_tag") or "", ""))
     return detections
 
 
