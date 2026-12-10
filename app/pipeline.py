@@ -16,7 +16,7 @@ from pathlib import Path
 from app.ai import spend
 from app.ai.client import AiUnavailableError, AiUpstreamError
 from app.config import get_settings
-from app.core import extractor, header_mapper, page_finder, schedule_judge
+from app.core import door_legend, extractor, header_mapper, page_finder, schedule_judge
 from app.core.extractor import (PageExtraction, extract_page, extract_pages,
                                 is_other_schedule)
 from app.core.pdf_doc import PdfDoc
@@ -545,6 +545,13 @@ def detect(doc: PdfDoc, *, debug: bool = False) -> Detection:
             door_pages, read)
         found += more_found
         unsure += more_unsure
+    if not found and not unsure:
+        # No table anywhere. Some sets never draw one and list their kinds of
+        # door instead, a mark and a description each -- see door_legend.
+        # Unsure, never found: a list is weaker evidence than a table.
+        legends = door_legend.find(doc)
+        unsure = [(0, e) for e in legends]
+        read |= {e.page for e in legends}
     return Detection(door_pages, missing, read, found, unsure, scores, candidates)
 
 

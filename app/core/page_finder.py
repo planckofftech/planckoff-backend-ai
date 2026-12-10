@@ -378,6 +378,38 @@ def _scored_bands(horizontal: list[TextItem]
     return scored
 
 
+# How many door numbers under a heading line are compared with it.
+_TAGS_BELOW = 5
+
+
+def _form(text: str) -> str:
+    """A value's form: D1 and D12 are both A9, 101A is 9A."""
+    return re.sub(r"[A-Z]+", "A", re.sub(r"\d+", "9", text.strip().upper()))
+
+
+def _opens_the_tag_column(line: list[TextItem], items: list[TextItem],
+                          tag_x: float) -> bool:
+    """Is this line's cell in the door-number column a door number?
+
+    The column itself says. Its values below the line have one form -- D2, D3,
+    D4 -- and a heading over them does not share it; the first door does.
+    """
+    near = [i for i in line if abs(i.x0 - tag_x) <= 2 * (i.y1 - i.y0)]
+    if not near:
+        return False
+    cell = min(near, key=lambda i: abs(i.x0 - tag_x))
+    if not any(ch.isdigit() for ch in cell.text):
+        return False
+    form = _form(cell.text)
+    bottom = max(i.y1 for i in line)
+    below = sorted((i for i in items if i.y0 >= bottom
+                    and abs(i.x0 - tag_x) <= 2 * (i.y1 - i.y0)),
+                   key=lambda i: i.y0)[:_TAGS_BELOW]
+    if len(below) < 2:
+        return False
+    return sum(_form(i.text) == form for i in below) * 2 > len(below)
+
+
 def _run_on(tags: list[TextItem], key, doors=None) -> tuple[int, list[TextItem]]:
     """The biggest cluster on this key, sized in doors -- `doors` gives how
     many each item stands for, one when not given."""
@@ -582,6 +614,12 @@ def _judge(horizontal: list[TextItem], band: list[TextItem], words: set[str],
     hits = len(counting)
     passed = (hits >= min_header_hits and max(tag_run, door_run) >= min_tag_run
               and bool((pooled or words) & _DOOR_MARKERS))
+    # A band whose own line holds the first door is that door's row, however
+    # many heading words its values happen to spell: Zelebrate's door D1 reads
+    # "CLOSER, DOOR STOP", out-scored the line of headings above it, and was
+    # taken for the heading -- its columns named "DOOR # D1" and "COUNT 1".
+    if passed and leaf and _opens_the_tag_column(leaf, horizontal, tag_x):
+        passed = False
     return PageCandidate(
         page_number, hits, header_y, tag_run, tag_x,
         hits * 2 + min(tag_run, 30), passed, len(horizontal),

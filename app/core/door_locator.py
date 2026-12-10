@@ -30,6 +30,7 @@ wrong location is worse than a flagged one.
 from __future__ import annotations
 
 import logging
+import math
 import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
@@ -54,6 +55,14 @@ _NEIGHBOUR_Y = 28.0
 _STACK_X = 22.0
 _STACK_Y = 26.0
 # Why a candidate lost points for being a room's number.
+# Letters of one word stand at most this many sizes apart -- see
+# _spelled_letter.
+_LETTER_GAP = 0.5
+# Numbers counting something off: this many in order, each within this many
+# sizes of the last -- see _counted_off.
+_COUNT_RUN = 4
+_COUNT_STEP = 3.0
+_COUNTED = re.compile(r"[0-9]{1,4}")
 _ROOM = "sits under a room name"
 _REFERENCE = "sits above a sheet reference"
 # Learning a page's door-tag mark: how many sure tags to read, and how many
@@ -206,6 +215,65 @@ def _in_a_reference_bubble(item: TextItem, items: list[TextItem],
     return False
 
 
+def _spelled_letter(item: TextItem, items: list[TextItem]) -> bool:
+    """Is this one letter of a word drawn a letter at a time?
+
+    Lettering set round a curve is drawn that way -- each letter its own piece,
+    turned to the curve -- and an architect's seal on every sheet prints
+    REGISTERED ARCHITECT and STATE OF TEXAS so. On Storage King, whose storage
+    door is mark A, each sheet's seal gave three A's in a ring, and six doors
+    were found in the title block. A mark stands alone; a letter of a word has
+    the next letter touching it.
+    """
+    text = item.text.strip()
+    if len(text) != 1:
+        return False
+    reach = item.size * _LETTER_GAP
+    return any(
+        o is not item and len(o.text.strip()) == 1
+        and o.x0 - reach <= item.x1 and item.x0 - reach <= o.x1
+        and o.y0 - reach <= item.y1 and item.y0 - reach <= o.y1
+        for o in items)
+
+
+def _counted_off(items: list[TextItem]) -> set[int]:
+    """Ids of the numbers that count something off in order: 1, 2, 3, ...
+
+    A stair numbers its treads that way, a car park its stalls. Hayden's stair
+    details circle treads 1 to 21 round a curved flight a circle apart, and in
+    a set whose door marks are 1 to 15 by kind those sheets printed every mark
+    -- more of each than the floor plans did -- so one was taken for the plan
+    the doors are counted on, and the floor plans for redraws of it. Doors are
+    not printed in order a few characters apart, in a line or round a curve.
+    """
+    by_value: dict[int, list[TextItem]] = defaultdict(list)
+    for item in items:
+        text = item.text.strip()
+        if _COUNTED.fullmatch(text):
+            by_value[int(text)].append(item)
+
+    def following(item: TextItem) -> TextItem | None:
+        reach = _COUNT_STEP * max(item.size, 1.0)
+        near = [o for o in by_value.get(int(item.text.strip()) + 1, [])
+                if math.hypot(o.cx - item.cx, o.cy - item.cy) <= reach]
+        return min(near, key=lambda o: math.hypot(o.cx - item.cx, o.cy - item.cy),
+                   default=None)
+
+    nxt = {id(i): following(i) for values in by_value.values() for i in values}
+    has_previous = {id(o) for o in nxt.values() if o is not None}
+    out: set[int] = set()
+    for values in by_value.values():
+        for item in values:
+            if id(item) in has_previous:
+                continue
+            run = [item]
+            while (after := nxt.get(id(run[-1]))) is not None and len(run) < 1000:
+                run.append(after)
+            if len(run) >= _COUNT_RUN:
+                out.update(id(i) for i in run)
+    return out
+
+
 def _company(item: TextItem, items: list[TextItem], tags: set[str]) -> tuple[int, list[str]]:
     """Reward a candidate for the things placed around it."""
     score, reasons = 0, []
@@ -345,12 +413,17 @@ def locate(doc: PdfDoc, tags: set[str], sheets: list[PlanSheet],
         learned[sheet.page] = _tag_size(items, tags)
         size = learned[sheet.page] if (size_filter and not shape) else None
         counts = Counter(i.text.strip() for i in items)
+        # A mark printed once per door of its kind is many candidates on a
+        # sheet, and a row of numbers counting treads is as many again.
+        counted_off = _counted_off(items) if every_printing else set()
 
         for item in items:
             text = item.text.strip()
             if text not in tags:
                 continue
             if size is not None and abs(item.size - size) > size * _SIZE_TOLERANCE:
+                continue
+            if _spelled_letter(item, items) or id(item) in counted_off:
                 continue
             if shape and wall_tags.enclosure_shape(
                     doc, sheet.page, item.cx, item.cy,
@@ -419,10 +492,14 @@ def locate(doc: PdfDoc, tags: set[str], sheets: list[PlanSheet],
                     ranked = [winner] + [c for c in ranked if c is not winner]
             if every_printing:
                 # Each printing on the page may be its own door. A printing that
-                # reads as a room number or a reference is still dropped, unless
-                # that would leave the page with none.
-                clean = [c for c in ranked if _ROOM not in c.reasons
-                         and _REFERENCE not in c.reasons]
+                # reads as a room number is still dropped, unless that would
+                # leave the page with none. One that reads as a reference is
+                # dropped outright: a sheet that prints a mark only as detail
+                # bubbles -- Hayden's entry details, 1 over A9.2 -- draws none
+                # of that kind of door, and a type mark has no single door to
+                # keep in its place.
+                ranked = [c for c in ranked if _REFERENCE not in c.reasons]
+                clean = [c for c in ranked if _ROOM not in c.reasons]
                 picked.extend(clean or ranked[:1])
             else:
                 picked.append(ranked[0])
@@ -430,6 +507,10 @@ def locate(doc: PdfDoc, tags: set[str], sheets: list[PlanSheet],
         # A tie between sheets goes to the one that is not a room number. On
         # one set the room 117, alone on its sheet, scored level with door 117
         # on the next sheet, and won by coming first.
+        if not picked:
+            # Every printing was a reference -- see every_printing above.
+            out.append(DoorSighting(tag, 0, "", "not_found"))
+            continue
         picked.sort(key=lambda c: (-c.score, _ROOM in c.reasons))
         best = picked[0]
         if contested and not every_printing:

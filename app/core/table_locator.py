@@ -671,6 +671,44 @@ def table_top(grid: TableGrid, items: list[TextItem], rulings: Rulings) -> float
     return grid.header_top
 
 
+# A row repeats a table's heading line when it prints this share of the
+# line's headings, and at least `_REPEAT_MIN` of them.
+_REPEAT_SHARE = 0.8
+_REPEAT_MIN = 3
+
+
+def repeats_heading(texts: list[str], headings: list[str]) -> bool:
+    """Whether a line of `texts` prints the heading line `headings` again."""
+    names = {" ".join(h.split()).upper() for h in headings if h.strip()}
+    if len(names) < _REPEAT_MIN:
+        return False
+    printed = {" ".join(t.split()).upper() for t in texts}
+    shared = len(names & printed)
+    return shared >= _REPEAT_MIN and shared >= len(names) * _REPEAT_SHARE
+
+
+def _stop_at_repeated_heading(grid: TableGrid, items: list[TextItem],
+                              headers: list[TextItem]) -> None:
+    """End the rows where the table's own heading line is printed again.
+
+    Two tables of one kind stacked on a sheet share their rules, so the row
+    walk runs from the first into the second: Storage King prints its STORAGE
+    DOOR SCHEDULE, one door, over its DOOR SCHEDULE of six under the same
+    MARK / WIDTH / HEIGHT / DOOR TYPE / FRAME TYPE / REMARKS, and the first was
+    read as seven doors. A repeat of the headings is the next table's.
+    """
+    bounds = grid.row_bounds
+    headings = [h.text for h in _bottom_heading_line(headers)]
+    for index in range(1, len(bounds) - 1):
+        top, bottom = bounds[index], bounds[index + 1]
+        texts = [i.text for i in items
+                 if i.horizontal and top <= i.cy < bottom
+                 and grid.left <= i.cx <= grid.right]
+        if repeats_heading(texts, headings):
+            grid.row_bounds = bounds[:index + 1]
+            return
+
+
 def _trim_to_tagged_rows(grid: TableGrid, items: list[TextItem],
                          tag_x: float) -> None:
     """Cut the ruled rows off where the tag column stops.
@@ -893,6 +931,7 @@ def locate_table(items: list[TextItem], rulings: Rulings, header_y: float,
         if len(leaf) < len(headers):
             grid = _ruled_grid(leaf, items, rulings, tag_x)
     if grid is not None:
+        _stop_at_repeated_heading(grid, items, headers)
         walked = list(grid.row_bounds)
         _trim_to_tagged_rows(grid, items, tag_x)
         # The column rules that start under a group heading are measured over
