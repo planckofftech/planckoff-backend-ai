@@ -473,6 +473,21 @@ def _thin_scan(doc: PdfDoc, page: int) -> bool:
         return False
 
 
+# A drawing number written after the project's own: Hayden's title blocks
+# number their sheets 19-016-A2, 19-016-A3, 19-016-A10.4.
+_AFTER_PROJECT = re.compile(r"^\d+-\d+(?:-\d+)*[-_ ]+(\S+)$")
+
+
+def _sheet_number(span: str) -> str:
+    """The sheet number a title-block span gives, or "" if it gives none."""
+    if SHEET_NUMBER.match(span):
+        return span
+    after = _AFTER_PROJECT.match(span)
+    if after and SHEET_NUMBER.match(after.group(1)):
+        return after.group(1)
+    return ""
+
+
 def sheet_of(doc: PdfDoc, page: int) -> PlanSheet:
     """The sheet number and title of one page.
 
@@ -480,7 +495,16 @@ def sheet_of(doc: PdfDoc, page: int) -> PlanSheet:
     that is information, not a failure.
     """
     spans = _largest_spans(doc, page)
-    number = next((s for s in spans if SHEET_NUMBER.match(s)), "")
+    number = next((n for n in map(_sheet_number, spans) if n), "")
+    if not number:
+        # Not always among the largest: Hayden sets its notes' headings bigger
+        # than 19-016-A2. Written after the project number it cannot be a
+        # cross-reference, which never carries one, so look further for it.
+        number = next(
+            (after.group(1) for i in sorted(doc.text_items(page - 1),
+                                            key=lambda i: -i.size)
+             if (after := _AFTER_PROJECT.match(i.text.strip()))
+             and SHEET_NUMBER.match(after.group(1))), "")
     if not number and _thin_scan(doc, page):
         # A scan laid over a title-block template: the template's labels are
         # text -- "Sheet Name", "Sheet No.", "Job No." -- and everything they

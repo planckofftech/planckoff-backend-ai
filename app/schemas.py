@@ -9,6 +9,9 @@ class ExtractionMethod(str, Enum):
 
     DETERMINISTIC_RULED = "deterministic_ruled"
     DETERMINISTIC_BANDED = "deterministic_banded"
+    # Not a table: a list of door kinds, a mark and its description each, under
+    # a DOOR SCHEDULE or DOOR TYPES heading. See app/core/door_legend.py.
+    DETERMINISTIC_LEGEND = "deterministic_legend"
     AI_VISION = "ai_vision"
     NONE = "none"
 

@@ -299,6 +299,7 @@ def _is_horizontal(direction: tuple[float, float], matrix: "fitz.Matrix") -> boo
 # whose text does is one of these -- see `_glyph_code_shifts`.
 _CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
 _READABLE = set(string.ascii_letters + string.digits + " .,-/'\"#&():;%+*=")
+_MIN_READABLE = 0.9
 
 # AutoCAD's SHX fonts are drawn as pen strokes, so a drawing exported with them
 # has no text layer where that lettering is: SynergenX's floor plan prints 225
@@ -317,30 +318,87 @@ _CAD_CODE = re.compile(r"%%[UODPC]", re.IGNORECASE)
 _SHX_CHAR_WIDTH = 0.6
 # Lines of wrapped lettering stand this many sizes apart.
 _SHX_LINE = 1.5
+# The narrowest a character of it is drawn against its height: a 1, measured
+# off a 111 boxed 12 wide and 13 tall, with a margin.
+_SHX_NARROWEST = 0.25
+# Up to this many characters a box's shape may fit the words read across or
+# on end, since a few characters may be as narrow as 1s or as wide as Ws.
+_SHX_SHORT = 3
+
+
+def _shx_on_end(width: float, height: float, length: int) -> bool | None:
+    """Whether a note's words read on end, by its box; None where the box
+    could hold them either way.
+
+    Upright, n characters of width w against height h box h by n*w; on end,
+    n*w by h. With w anywhere from `_SHX_NARROWEST` of h to h, the two shapes
+    overlap for a few characters -- two narrow 1s upright box like two wide Ws
+    on end -- and only a box outside that overlap says which. A single
+    character is never wider than tall upright, so its box always says.
+
+    A longer note is on end only where its box is taller than its characters
+    would stand side by side: a narrow 111 boxed 12 wide and 13 tall reads
+    across.
+    """
+    if length > _SHX_SHORT:
+        return height > width * max(1.0, _SHX_CHAR_WIDTH * length)
+    ratio = height / width if width else float("inf")
+    if length == 1:
+        return ratio < 1.0
+    upright = ratio <= 1.0 / (_SHX_NARROWEST * length)
+    on_end = ratio >= _SHX_NARROWEST * length
+    if upright != on_end:
+        return on_end
+    return None
 
 
 def _shx_items(page, matrix, have: list[TextItem]) -> list[TextItem]:
     """The SHX lettering on a page as text items, where the text layer does not
-    already carry it. See `_SHX`."""
+    already carry it. See `_SHX`.
+
+    Read off the annotations' own keys rather than through PyMuPDF's
+    annotation objects, which build every property of each one: on Hayden's 28
+    sheets, 10,769 notes took 28 s that way and 1.8 s this way.
+    """
+    doc = page.parent
     try:
-        annots = list(page.annots() or [])
+        squares = [x[0] for x in page.annot_xrefs()
+                   if x[1] == fitz.PDF_ANNOT_SQUARE]
     except Exception:  # noqa: BLE001 - a page whose annotations cannot be read has none
         return []
-    out: list[TextItem] = []
-    for annot in annots:
-        info = annot.info or {}
-        if _SHX not in (info.get("title") or "") + (info.get("subject") or ""):
+    notes = []
+    for xref in squares:
+        try:
+            label = doc.xref_get_key(xref, "T")[1] + doc.xref_get_key(xref, "Subj")[1]
+            if _SHX not in label:
+                continue
+            kind, content = doc.xref_get_key(xref, "Contents")
+            box = doc.xref_get_key(xref, "Rect")[1]
+            corners = [float(v) for v in box.strip("[]").split()]
+        except Exception:  # noqa: BLE001 - one unreadable note is skipped
+            continue
+        if kind != "string" or len(corners) != 4:
             continue
         text = " ".join(_CAD_CODE.sub(lambda m: _CAD_CODES[m.group(0).upper()],
-                                      info.get("content") or "").split())
+                                      content).split())
         if not text:
             continue
-        rect = annot.rect * matrix
+        # The key is in PDF space, corners in any order; into the page's
+        # space, then turned as the page is shown.
+        rect = (fitz.Rect(corners) * page.transformation_matrix).normalize() * matrix
         x0, x1 = sorted((rect.x0, rect.x1))
         y0, y1 = sorted((rect.y0, rect.y1))
-        # On end only where the box is taller than its characters would stand
-        # side by side: a narrow 111 boxed 12 wide and 13 tall reads across.
-        horizontal = (y1 - y0) <= (x1 - x0) * max(1.0, _SHX_CHAR_WIDTH * len(text))
+        notes.append((x0, y0, x1, y1, text,
+                      _shx_on_end(x1 - x0, y1 - y0, len(text))))
+
+    # A note whose box could read either way reads as most of the sheet's
+    # lettering does.
+    decided = [on_end for *_, on_end in notes if on_end is not None]
+    usual = sum(decided) * 2 > len(decided)
+
+    out: list[TextItem] = []
+    for x0, y0, x1, y1, text, on_end in notes:
+        horizontal = not (usual if on_end is None else on_end)
         across, along = (y1 - y0, x1 - x0) if horizontal else (x1 - x0, y1 - y0)
         # The box's height is the size, unless the box is far taller than one
         # line of its words could be: a narrow number such as 111 is not set
@@ -361,7 +419,6 @@ def _shx_items(page, matrix, have: list[TextItem]) -> list[TextItem]:
         out.append(TextItem(x0, y0, x1, y1, text, round(size, 2), horizontal,
                             _SHX))
     return out
-_MIN_READABLE = 0.9
 
 
 def _glyph_code_shifts(raw: dict) -> dict[str, int]:

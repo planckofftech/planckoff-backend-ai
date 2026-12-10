@@ -9,9 +9,10 @@ from dataclasses import dataclass, field
 from app.core import (cell_mapper, dimensions, header_mapper, page_finder,
                       row_builder)
 from app.core.page_finder import PageCandidate
-from app.core.pdf_doc import PdfDoc
+from app.core.pdf_doc import PdfDoc, TextItem
 from app.core.table_locator import (TableNotFoundError, locate_table,
-                                    table_bounds, table_title)
+                                    repeats_heading, table_bounds,
+                                    table_title)
 from app.schemas import DoorRow, ExtractionMethod
 
 log = logging.getLogger(__name__)
@@ -684,6 +685,50 @@ def _one_reading_per_table(found: list[PageExtraction]) -> list[PageExtraction]:
     return sorted(kept, key=lambda e: (e.page, -len(e.rows)))
 
 
+# Heading lines within this distance of a band already read are that band.
+_SAME_LINE = 3.0
+
+
+def _same_headings_again(items: list[TextItem], candidate: PageCandidate,
+                         read_here: list[PageExtraction],
+                         bands: list[PageCandidate]) -> list[PageCandidate]:
+    """Further tables on a schedule sheet, found by their headings alone.
+
+    A table of one or two doors has no column of door numbers to be found by,
+    however plainly it is a door schedule. Storage King prints a STORAGE DOOR
+    SCHEDULE of one door, A, over its DOOR SCHEDULE, under the same MARK /
+    WIDTH / HEIGHT / DOOR TYPE / FRAME TYPE / REMARKS; it was never read, so
+    the warehouse's overhead doors were never counted. The sheet itself says
+    what it is: the line of headings of a schedule read on it, printed again.
+    Its door numbers stand under the heading of that schedule's door column.
+    """
+    lines: dict[int, list[TextItem]] = {}
+    for item in items:
+        if item.horizontal:
+            lines.setdefault(int(round(item.cy / _SAME_LINE)), []).append(item)
+    taken = [b.header_y for b in bands]
+    out: list[PageCandidate] = []
+    for extraction in read_here:
+        if "door_tag" not in extraction.mapped:
+            continue
+        tag_heading = " ".join(
+            extraction.headers[extraction.mapped.index("door_tag")].split()).upper()
+        for line in lines.values():
+            if not repeats_heading([i.text for i in line], extraction.headers):
+                continue
+            y = min(i.y0 for i in line)
+            if any(abs(y - t) <= 2 * _SAME_LINE for t in taken):
+                continue
+            tag = [i for i in line if " ".join(i.text.split()).upper() == tag_heading]
+            if not tag:
+                continue
+            taken.append(y)
+            out.append(PageCandidate(candidate.page, candidate.header_hits, y,
+                                     0, tag[0].x0, 0, True,
+                                     candidate.item_count))
+    return out
+
+
 def extract_pages(doc: PdfDoc, candidates: list[PageCandidate]) -> list[PageExtraction]:
     """Every schedule on every candidate page. A page that throws is recorded,
     not fatal.
@@ -696,42 +741,63 @@ def extract_pages(doc: PdfDoc, candidates: list[PageCandidate]) -> list[PageExtr
     rejected: list[PageExtraction] = []
     seen: set[tuple[int, int]] = set()
 
+    def read(band: PageCandidate, *, repeated: bool = False) -> None:
+        # Where the table sits, on both axes. Keyed on height alone, two
+        # schedules printed side by side share a key and the second is
+        # thrown away -- see page_finder.header_bands.
+        key = (band.page, int(round(band.header_y)), int(round(band.tag_x)))
+        if key in seen:
+            return
+        seen.add(key)
+        try:
+            extraction = extract_page(doc, band)
+        except (TableNotFoundError, IndexError, ValueError) as exc:
+            out.append(PageExtraction(
+                band.page, ExtractionMethod.NONE, [], [],
+                [f"page {band.page}: a table at y={band.header_y:.0f} "
+                 f"could not be read ({exc})"],
+            ))
+            return
+
+        if is_other_schedule(extraction.title):
+            skipped.append(extraction)
+            return
+
+        # A table under a read schedule's own headings has nothing left to
+        # prove but its doors -- see _same_headings_again.
+        if repeated:
+            if extraction.rows and "door_tag" in extraction.mapped:
+                out.append(extraction)
+            return
+        if not looks_like_a_schedule(extraction.mapped, extraction.headers,
+                                     extraction.rows):
+            rejected.append(extraction)
+            return
+        out.append(extraction)
+
     for candidate in candidates:
         # This page already passed the structural gates, so the expensive
         # question -- is this a schedule sheet? -- is settled. Additional
         # tables on it can be admitted on a lower bar; a guestroom schedule
         # with seven rows is still a schedule.
+        items = doc.text_items(candidate.page - 1)
         bands = page_finder.header_bands(
-            doc.text_items(candidate.page - 1), candidate.page,
-            min_tag_run=_SECONDARY_TAG_RUN,
+            items, candidate.page, min_tag_run=_SECONDARY_TAG_RUN,
         ) or [candidate]
         for band in bands:
-            # Where the table sits, on both axes. Keyed on height alone, two
-            # schedules printed side by side share a key and the second is
-            # thrown away -- see page_finder.header_bands.
-            key = (band.page, int(round(band.header_y)), int(round(band.tag_x)))
-            if key in seen:
-                continue
-            seen.add(key)
-            try:
-                extraction = extract_page(doc, band)
-            except (TableNotFoundError, IndexError, ValueError) as exc:
-                out.append(PageExtraction(
-                    band.page, ExtractionMethod.NONE, [], [],
-                    [f"page {band.page}: a table at y={band.header_y:.0f} "
-                     f"could not be read ({exc})"],
-                ))
-                continue
-
-            if is_other_schedule(extraction.title):
-                skipped.append(extraction)
-                continue
-
-            if not looks_like_a_schedule(extraction.mapped, extraction.headers,
-                                         extraction.rows):
-                rejected.append(extraction)
-                continue
-            out.append(extraction)
+            read(band)
+        # And a table too short for any bar: one printed under the same
+        # headings as a schedule read here -- see _same_headings_again --
+        # whether or not its band was found.
+        read_here = [e for e in out if e.page == candidate.page and e.rows]
+        for band in _same_headings_again(items, candidate, read_here, bands):
+            read(band, repeated=True)
+        for extraction in [e for e in rejected if e.page == candidate.page]:
+            if (extraction.rows and "door_tag" in extraction.mapped
+                    and any(repeats_heading(extraction.headers, e.headers)
+                            for e in read_here)):
+                rejected.remove(extraction)
+                out.append(extraction)
 
     # The test above is meant to remove junk that sits *alongside* a real
     # schedule. When it rejects everything, the page still passed the full
