@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 
+from app.core.mark_convention import stated_count
 from app.schemas import DoorRow, ExtractionResult
 
 # Column bands as printed on the template, in order.
@@ -139,8 +140,8 @@ def master_row(row: DoorRow) -> dict[str, str]:
     if leaves := _leaf_count(row):
         out["LEAF COUNT"] = leaves
 
-    # A schedule lists each opening once unless it says otherwise.
-    out.setdefault("QUANTITY", "1")
+    # A schedule lists each opening once unless its count column says otherwise.
+    out["QUANTITY"] = stated_count(row) or "1"
     return out
 
 
