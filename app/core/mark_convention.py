@@ -90,6 +90,17 @@ def _letters(header: str) -> str:
     return re.sub(r"[^A-Z]", "", header.upper())
 
 
+def stated_count(row: DoorRow) -> str:
+    """How many doors this row stands for, where its schedule prints a count
+    column (COUNT, QTY, QUANTITY) holding a whole number; else empty."""
+    for key in sorted(row.extra):
+        if _letters(key) in _COUNT_HEADERS:
+            value = (row.extra.get(key) or "").strip()
+            if _WHOLE_NUMBER.fullmatch(value):
+                return value
+    return ""
+
+
 def stated_counts(rows: list[DoorRow]) -> dict[str, int] | None:
     """Doors per mark, where the schedule prints a count column; else None.
 

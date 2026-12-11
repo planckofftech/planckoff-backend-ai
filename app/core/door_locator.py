@@ -35,7 +35,7 @@ import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 
-from app.core import stacked_tags, wall_tags
+from app.core import header_mapper, stacked_tags, wall_tags
 from app.core.pdf_doc import PdfDoc, TextItem
 from app.core.plan_index import SHEET_NUMBER, PlanSheet
 
@@ -70,6 +70,11 @@ _REFERENCE = "sits above a sheet reference"
 _SHAPE_SAMPLES, _MIN_SHAPE_SAMPLES = 12, 3
 # A dimension string carries feet or inch marks.
 _DIMENSION = re.compile(r"[0-9]\s*['’\"]")
+# A caption under a drawing of a kind of door: COUNT: 1, LOCATION: FACADE,
+# FRAME: AL, one under another -- see _captioned_drawings.
+_CAPTION_LINE = re.compile(r"([A-Z][A-Z .#/&-]{1,24}):\s*\S")
+_CAPTION_LINES = 3
+_CAPTION_FIELDS = 2
 
 
 @dataclass(slots=True)
@@ -234,6 +239,72 @@ def _spelled_letter(item: TextItem, items: list[TextItem]) -> bool:
         and o.x0 - reach <= item.x1 and item.x0 - reach <= o.x1
         and o.y0 - reach <= item.y1 and item.y0 - reach <= o.y1
         for o in items)
+
+
+def _captioned_drawings(items: list[TextItem], ground: list | None = None
+                        ) -> list[tuple[float, float, float, float]]:
+    """The drawings of a kind of door on this sheet, as rectangles.
+
+    A sheet that prints the schedule may also draw each kind of door in
+    elevation and caption it with the schedule's own columns, one per line --
+    COUNT: 1 / LOCATION: FACADE / FRAME: AL. The mark drawn on that elevation
+    is the kind's name, not a door on the plan: Zelebrate's AR-1.10 draws D1
+    to D4 that way beside the second-floor plan, which has none of them.
+
+    A caption is a stack of such lines, centred one over the other, whose
+    keys name at least two of a door schedule's columns. Its drawing stands
+    above it, as tall as it is wide. As wide as the line it stands on: the
+    widest horizontal line (`ground`) over the caption's centre, no further
+    above it than the caption is tall. Where none is drawn, half the way to
+    the next caption in the row, or the caption's own width each side.
+    """
+    lines = []
+    for item in items:
+        if not item.horizontal:
+            continue
+        match = _CAPTION_LINE.match(item.text.strip().upper())
+        if match:
+            lines.append((item, match.group(1).strip()))
+    lines.sort(key=lambda l: (l[0].y0, l[0].x0))
+
+    blocks: list[list[tuple[TextItem, str]]] = []
+    for item, key in lines:
+        height = item.y1 - item.y0
+        for block in blocks:
+            last = block[-1][0]
+            if (0 < item.y0 - last.y0 <= 2 * height
+                    and abs(item.cx - last.cx) <= 2 * height):
+                block.append((item, key))
+                break
+        else:
+            blocks.append([(item, key)])
+
+    captions = []
+    for block in blocks:
+        if len(block) < _CAPTION_LINES:
+            continue
+        mapped, _ = header_mapper.map_headers([key for _, key in block])
+        if len({m for m in mapped if m and m != "comments"}) < _CAPTION_FIELDS:
+            continue
+        captions.append((min(i.x0 for i, _ in block), block[0][0].y0,
+                         max(i.x1 for i, _ in block), block[-1][0].y1))
+
+    out = []
+    for left, top, right, bottom in captions:
+        cx, width, tall = (left + right) / 2, right - left, bottom - top
+        under = [g for g in ground or []
+                 if g.start <= cx <= g.end and 0 < top - g.pos <= tall]
+        if under:
+            line = max(under, key=lambda g: g.end - g.start)
+            span = line.end - line.start
+            out.append((line.start, top - span, line.end, top))
+            continue
+        row = [(l + r) / 2 for l, t, r, _ in captions
+               if (l, t, r) != (left, top, right)
+               and abs(t - top) <= width / 4]
+        reach = min((abs(c - cx) / 2 for c in row), default=width)
+        out.append((cx - reach, top - 2 * reach, cx + reach, top))
+    return out
 
 
 def _counted_off(items: list[TextItem]) -> set[int]:
@@ -403,6 +474,15 @@ def locate(doc: PdfDoc, tags: set[str], sheets: list[PlanSheet],
             log.info("door_locator: page %d, ignoring %d text items inside the "
                      "schedule's own %d table(s)", sheet.page,
                      before - len(items), len(blanked))
+        # A mark on a drawing of its kind of door names the kind.
+        drawings = _captioned_drawings(items)
+        if drawings:
+            drawings = _captioned_drawings(
+                items, doc.rulings(sheet.page - 1).horizontal)
+        if drawings:
+            items = [i for i in items
+                     if not any(d[0] <= i.cx <= d[2] and d[1] <= i.cy <= d[3]
+                                for d in drawings)]
         # `101` over `A` is door 101A -- see stacked_tags.
         items = stacked_tags.join(items, tags)
         # A named mark stands the size test down on its own. Leaving the two
