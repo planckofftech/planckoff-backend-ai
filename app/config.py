@@ -1,4 +1,4 @@
-﻿from functools import lru_cache
+from functools import lru_cache
 from typing import Annotated
 
 from pydantic import AfterValidator
@@ -185,6 +185,9 @@ class Settings(BaseSettings):
     price_watch_gap_s: float = 3.0
     # A PDF over this is not downloaded. The largest book loaded is far under it.
     price_watch_max_mb: float = 300.0
+
+    # R2 prefix for door & frame manufacturer price books (e.g. door-price-books/DAYBAR/1_....pdf)
+    door_price_books_prefix: str = "door-price-books/"
 
     log_level: str = "INFO"
 
