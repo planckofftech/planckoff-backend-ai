@@ -9,6 +9,7 @@ from app.api import job_queue
 from app.api.areas import router as areas_router
 from app.api.price_watch import router as price_watch_router
 from app.api.prices import router as prices_router
+from app.api.door_prices import router as door_prices_router
 from app.api.routes import router
 from app.api.pages import router as pages_router
 from app.api.schedule_areas import router as schedule_areas_router
@@ -86,6 +87,8 @@ app.include_router(thumbnails_router)
 app.include_router(full_pages_router)
 # Hardware list prices. Reads only what scripts/load_price_book.py stored.
 app.include_router(prices_router)
+# Door & frame list prices from R2 door-price-books/ (in-memory, no DB writes).
+app.include_router(door_prices_router)
 # Watching the makers' websites for new editions of those books.
 app.include_router(price_watch_router)
 
